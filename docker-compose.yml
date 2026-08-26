@@ -1,0 +1,21 @@
+services:
+  backend:
+    build: ./belaku-backend
+    env_file: ./belaku-backend/.env
+    environment:
+      GATEWAY_SEND_URL: http://gateway:3000/send
+      GATEWAY_URL: http://gateway:3000
+    ports: ["8000:8000"]
+    volumes: ["./belaku-backend:/app"]
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  gateway:
+    build: ./belaku-whatsapp-gateway
+    env_file: ./belaku-whatsapp-gateway/.env
+    environment:
+      BACKEND_WEBHOOK_URL: http://backend:8000/webhook/inbound
+      BACKEND_URL: http://backend:8000
+      WHATSAPP_AUTH_DIR: /app/auth
+    ports: ["3000:3000"]
+    volumes: ["./belaku-whatsapp-gateway/auth:/app/auth"]
+    depends_on: [backend]
