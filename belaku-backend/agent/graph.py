@@ -48,6 +48,7 @@ class AgentState(TypedDict, total=False):
     known_name: str | None
     intent: str
     medical: bool
+    escalated: bool  # already waiting on staff; do not alert again, do not resume intake
     alert_reason: str | None
     reply: str
     new_stage: LeadStage | None
@@ -179,7 +180,25 @@ GREETING = re.compile(
 )
 
 
+def _open_alert(session: Session, lead_id: int) -> bool:
+    return (
+        session.scalar(
+            select(StaffAlert.id)
+            .where(StaffAlert.lead_id == lead_id, StaffAlert.resolved.is_(False))
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def classify_intent(state: AgentState) -> AgentState:
+    # A lead waiting on a human stays with the human: escalation ends only when
+    # staff resolve the alert, never because the patient sent another message.
+    # ponytail: any open alert holds the lead, not only medical ones. Add an alert
+    # type column if benign alerts (garbled output) turn out to hold leads too long.
+    if _open_alert(state["session"], state["lead_id"]):
+        return {"intent": "unclear", "escalated": True}
+
     if GREETING.fullmatch(state["message_text"].strip()):
         return {"intent": "new_inquiry", "medical": False}
 
@@ -242,10 +261,13 @@ def handle_booking(state: AgentState) -> AgentState:
 
 def handle_unclear(state: AgentState) -> AgentState:
     """Never answers. Logs for staff and sends the callback line."""
-    reason = state.get("alert_reason") or (
-        "medical question — needs a human" if state.get("medical") else f"{state.get('intent')} — needs a human"
-    )
-    state["session"].add(StaffAlert(lead_id=state["lead_id"], reason=reason))
+    if not state.get("escalated"):  # one open alert per lead, not one per message
+        reason = state.get("alert_reason") or (
+            "medical question — needs a human"
+            if state.get("medical")
+            else f"{state.get('intent')} — needs a human"
+        )
+        state["session"].add(StaffAlert(lead_id=state["lead_id"], reason=reason))
     return {"reply": prompts.STAFF_CALLBACK}
 
 

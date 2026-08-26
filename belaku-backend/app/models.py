@@ -12,6 +12,7 @@ from sqlalchemy import (
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -164,5 +165,10 @@ class StaffAlert(Base):
     id: Mapped[int] = _pk()
     lead_id: Mapped[int] = _lead_fk()
     reason: Mapped[str] = mapped_column(Text, nullable=False)
-    resolved: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    # default=False so the ORM sends a real boolean: a *string* server_default renders as
+    # DEFAULT 'false', which Postgres casts but SQLite stores as the text "false" —
+    # and then `resolved IS false` matches nothing. text() keeps the DDL unquoted too.
+    resolved: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     created_at: Mapped[datetime] = _created_at()

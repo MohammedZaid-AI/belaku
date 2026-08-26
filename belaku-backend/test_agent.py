@@ -151,15 +151,44 @@ def test_medical_message_never_answered():
         assert lead.stage is LeadStage.new  # no stage change on a handoff
 
 
+def test_medical_escalation_holds_until_staff_resolve():
+    """The reported bug: the next message resumed intake/booking as if nothing happened."""
+    with Session(engine) as s:
+        lead = new_lead(s, "9007")
+        fake_llm({"intent": "new_inquiry", "medical": True})
+        assert agent.run(s, lead, "severe headache for three days") == prompts.STAFF_CALLBACK
+
+        # a slot pick, which would book if it ever reached handle_booking
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        assert agent.run(s, lead, "1") == prompts.STAFF_CALLBACK
+        s.commit()
+
+        assert s.scalar(select(Appointment).where(Appointment.lead_id == lead.id)) is None
+        assert lead.stage is LeadStage.new
+        alerts = s.scalars(select(StaffAlert).where(StaffAlert.lead_id == lead.id)).all()
+        assert len(alerts) == 1, "must not raise a fresh alert on every message"
+        # a string server_default stores "false" as text here and the latch silently opens
+        assert alerts[0].resolved is False, alerts[0].resolved
+
+        alerts[0].resolved = True  # staff handled it — the bot resumes
+        fake_llm(
+            {"intent": "new_inquiry", "medical": False},
+            {"reply": "May I have your name?", "name": None, "complete": False},
+        )
+        assert "your name" in agent.run(s, lead, "still on for a cleaning?")
+
+
 def test_bare_greeting_is_new_inquiry_not_unclear():
     """Brevity is not ambiguity: 'hey' goes to intake, never to the staff-alert path."""
-    for greeting in ("hey", "Hi!", "hello", "  Good morning ", "hiii"):
-        assert agent.classify_intent({"message_text": greeting})["intent"] == "new_inquiry", greeting
-    # anything past the greeting must still reach the model, or it skips the medical check
-    assert not agent.GREETING.fullmatch("hi, my tooth hurts")
-
     with Session(engine) as s:
         lead = new_lead(s, "9006")
+        state = {"session": s, "lead_id": lead.id}  # same shape run() hands the graph
+        for greeting in ("hey", "Hi!", "hello", "  Good morning ", "hiii"):
+            out = agent.classify_intent({**state, "message_text": greeting})
+            assert out["intent"] == "new_inquiry", greeting
+        # anything past the greeting must still reach the model, or it skips the medical check
+        assert not agent.GREETING.fullmatch("hi, my tooth hurts")
+
         # only the intake reply is queued — a greeting must not consume an LLM call
         fake_llm({"reply": "Hello! May I have your name?", "name": None, "complete": False})
         reply = agent.run(s, lead, "hey")
