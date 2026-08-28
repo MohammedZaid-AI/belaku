@@ -3,11 +3,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { supabase } from './supabase.js';
 
 const STAGES = ['new', 'contacted', 'qualified', 'follow_up', 'booked', 'visited', 'lost'];
-const TABS = ['Leads', 'Staff Alerts', 'Appointments'];
+const PAGES = ['Leads', 'Staff Alerts', 'Appointments'];
 
 const when = (ts) => (ts ? new Date(ts).toLocaleString() : '—');
 
-/** One query, three states. Saves repeating loading/error handling in every view. */
+/** One query, three states. Saves repeating loading/empty handling in every page. */
 function useRows(query, deps = []) {
   const [state, setState] = useState({ rows: null, error: null });
   const run = useCallback(() => {
@@ -18,10 +18,11 @@ function useRows(query, deps = []) {
   return [state.rows, state.error, run];
 }
 
-function Panel({ rows, error, children }) {
+/** Loading / error / empty. Children render only when there is something to show. */
+function Panel({ rows, error, empty, children }) {
   if (error) return <p className="p-4 text-red-700">{error.message}</p>;
   if (rows === null) return <p className="p-4 text-gray-500">Loading…</p>;
-  if (rows.length === 0) return <p className="p-4 text-gray-500">Nothing here.</p>;
+  if (rows.length === 0) return <p className="p-4 text-gray-500">{empty}</p>;
   return children;
 }
 
@@ -29,12 +30,61 @@ const TH = ({ children }) => (
   <th className="px-3 py-2 text-left font-medium text-gray-600">{children}</th>
 );
 
+function ConversationPanel({ lead, onClose }) {
+  useEffect(() => {
+    const esc = (e) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', esc);
+    return () => window.removeEventListener('keydown', esc);
+  }, [onClose]);
+
+  const msgs = lead.conversations ?? [];
+
+  return (
+    <aside className="fixed inset-y-0 right-0 flex w-full max-w-md flex-col border-l border-gray-300 bg-white shadow-lg">
+      <header className="flex items-start justify-between border-b border-gray-300 px-4 py-3">
+        <div>
+          <h2 className="font-semibold">{lead.name || 'Unnamed lead'}</h2>
+          <p className="text-sm text-gray-500">
+            {lead.phone_number} · {lead.stage}
+          </p>
+        </div>
+        <button
+          className="cursor-pointer px-2 text-xl leading-none text-gray-500 hover:text-gray-900"
+          onClick={onClose}
+          aria-label="Close conversation"
+        >
+          ×
+        </button>
+      </header>
+
+      <div className="flex-1 space-y-2 overflow-y-auto bg-gray-50 p-4">
+        {msgs.length === 0 && <p className="text-gray-500">No messages yet.</p>}
+        {msgs.map((m) => (
+          <div
+            key={m.id}
+            className={
+              m.direction === 'inbound'
+                ? 'mr-auto max-w-[85%] rounded border border-gray-300 bg-white px-3 py-2'
+                : 'ml-auto max-w-[85%] rounded border border-blue-200 bg-blue-50 px-3 py-2'
+            }
+          >
+            <div className="text-xs text-gray-500">
+              {m.direction === 'inbound' ? 'Patient' : 'Clinic'} · {when(m.created_at)}
+            </div>
+            <div className="whitespace-pre-wrap">{m.message_text}</div>
+          </div>
+        ))}
+      </div>
+    </aside>
+  );
+}
+
 function Leads() {
   const [stage, setStage] = useState('');
   const [openId, setOpenId] = useState(null);
 
-  // Conversations come back with the lead: the expanded row needs them anyway, and
-  // the newest one is the "last activity" column. One round trip instead of N+1.
+  // Conversations come back with the lead: the side panel needs them anyway, and the
+  // newest one is the "last activity" column. One round trip instead of N+1.
   const [rows, error] = useRows(
     () =>
       supabase
@@ -46,13 +96,14 @@ function Leads() {
   );
 
   const shown = (rows ?? []).filter((l) => !stage || l.stage === stage);
+  const open = shown.find((l) => l.id === openId);
 
   return (
-    <div>
+    <>
       <label className="mb-3 flex items-center gap-2 text-sm">
         Stage:
         <select
-          className="rounded border border-gray-300 px-2 py-1"
+          className="rounded border border-gray-300 bg-white px-2 py-1"
           value={stage}
           onChange={(e) => setStage(e.target.value)}
         >
@@ -66,62 +117,45 @@ function Leads() {
         </span>
       </label>
 
-      <Panel rows={rows} error={error}>
-        <table className="w-full border-collapse bg-white text-sm">
-          <thead className="border-b border-gray-300 bg-gray-50">
-            <tr>
-              <TH>Name</TH>
-              <TH>Phone</TH>
-              <TH>Stage</TH>
-              <TH>Source</TH>
-              <TH>Last activity</TH>
-            </tr>
-          </thead>
-          <tbody>
-            {shown.map((lead) => {
-              const msgs = lead.conversations ?? [];
-              const last = msgs.at(-1)?.created_at ?? lead.created_at;
-              return (
-                <tr key={lead.id} className="border-b border-gray-200 align-top">
-                  <td colSpan={5} className="p-0">
-                    <button
-                      className="flex w-full cursor-pointer text-left hover:bg-gray-50"
-                      onClick={() => setOpenId(openId === lead.id ? null : lead.id)}
-                    >
-                      <span className="w-1/5 px-3 py-2">{lead.name || '—'}</span>
-                      <span className="w-1/5 px-3 py-2">{lead.phone_number}</span>
-                      <span className="w-1/5 px-3 py-2">{lead.stage}</span>
-                      <span className="w-1/5 px-3 py-2">{lead.source}</span>
-                      <span className="w-1/5 px-3 py-2">{when(last)}</span>
-                    </button>
-                    {openId === lead.id && (
-                      <div className="space-y-2 border-t border-gray-200 bg-gray-50 px-4 py-3">
-                        {msgs.length === 0 && <p className="text-gray-500">No messages yet.</p>}
-                        {msgs.map((m) => (
-                          <div
-                            key={m.id}
-                            className={
-                              m.direction === 'inbound'
-                                ? 'mr-auto max-w-lg rounded border border-gray-300 bg-white px-3 py-2'
-                                : 'ml-auto max-w-lg rounded border border-blue-200 bg-blue-50 px-3 py-2'
-                            }
-                          >
-                            <div className="text-xs text-gray-500">
-                              {m.direction === 'inbound' ? 'Patient' : 'Clinic'} · {when(m.created_at)}
-                            </div>
-                            <div className="whitespace-pre-wrap">{m.message_text}</div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+      <Panel rows={rows} error={error} empty="No leads yet.">
+        {shown.length === 0 ? (
+          <p className="p-4 text-gray-500">No leads in stage “{stage}”.</p>
+        ) : (
+          <table className="w-full border-collapse bg-white text-sm">
+            <thead className="border-b border-gray-300 bg-gray-50">
+              <tr>
+                <TH>Name</TH>
+                <TH>Phone</TH>
+                <TH>Stage</TH>
+                <TH>Source</TH>
+                <TH>Last activity</TH>
+              </tr>
+            </thead>
+            <tbody>
+              {shown.map((lead) => (
+                <tr
+                  key={lead.id}
+                  onClick={() => setOpenId(lead.id)}
+                  className={`cursor-pointer border-b border-gray-200 hover:bg-gray-50 ${
+                    lead.id === openId ? 'bg-gray-100' : ''
+                  }`}
+                >
+                  <td className="px-3 py-2">{lead.name || '—'}</td>
+                  <td className="px-3 py-2">{lead.phone_number}</td>
+                  <td className="px-3 py-2">{lead.stage}</td>
+                  <td className="px-3 py-2">{lead.source}</td>
+                  <td className="px-3 py-2">
+                    {when(lead.conversations?.at(-1)?.created_at ?? lead.created_at)}
                   </td>
                 </tr>
-              );
-            })}
-          </tbody>
-        </table>
+              ))}
+            </tbody>
+          </table>
+        )}
       </Panel>
-    </div>
+
+      {open && <ConversationPanel lead={open} onClose={() => setOpenId(null)} />}
+    </>
   );
 }
 
@@ -138,14 +172,14 @@ function StaffAlerts() {
 
   async function resolve(id) {
     const { error: err } = await supabase.from('staff_alerts').update({ resolved: true }).eq('id', id);
-    // Refetch rather than splicing local state: if RLS or a constraint blocked the
-    // update, the row must stay visible instead of silently vanishing from the list.
+    // Refetch rather than splicing local state: if an RLS policy blocked the update,
+    // the row must stay visible instead of silently vanishing from the list.
     if (err) alert(`Could not resolve: ${err.message}`);
     reload();
   }
 
   return (
-    <Panel rows={rows} error={error}>
+    <Panel rows={rows} error={error} empty="No unresolved alerts.">
       <ul className="space-y-2">
         {(rows ?? []).map((a) => (
           <li
@@ -184,7 +218,7 @@ function Appointments() {
   );
 
   return (
-    <Panel rows={rows} error={error}>
+    <Panel rows={rows} error={error} empty="No upcoming appointments.">
       <table className="w-full border-collapse bg-white text-sm">
         <thead className="border-b border-gray-300 bg-gray-50">
           <tr>
@@ -212,33 +246,30 @@ function Appointments() {
 }
 
 export default function App() {
-  const [tab, setTab] = useState(TABS[0]);
+  const [page, setPage] = useState(PAGES[0]);
 
   return (
-    <div className="min-h-screen bg-gray-100 text-gray-900">
-      <header className="border-b border-gray-300 bg-white px-6 py-3">
-        <h1 className="text-lg font-semibold">Belaku Admin</h1>
-      </header>
-
-      <nav className="flex gap-1 border-b border-gray-300 bg-white px-6">
-        {TABS.map((t) => (
+    <div className="flex min-h-screen bg-gray-100 text-gray-900">
+      <nav className="w-48 shrink-0 border-r border-gray-300 bg-white p-3">
+        <h1 className="mb-4 px-2 text-lg font-semibold">Belaku</h1>
+        {PAGES.map((p) => (
           <button
-            key={t}
-            className={`cursor-pointer border-b-2 px-4 py-2 text-sm ${
-              tab === t ? 'border-gray-800 font-medium' : 'border-transparent text-gray-500'
+            key={p}
+            className={`block w-full cursor-pointer rounded px-2 py-1.5 text-left text-sm ${
+              page === p ? 'bg-gray-800 text-white' : 'hover:bg-gray-100'
             }`}
-            onClick={() => setTab(t)}
+            onClick={() => setPage(p)}
           >
-            {t}
+            {p}
           </button>
         ))}
       </nav>
 
-      <main className="p-6">
-        {/* Remount on tab change so each view refetches when you come back to it. */}
-        {tab === 'Leads' && <Leads key="leads" />}
-        {tab === 'Staff Alerts' && <StaffAlerts key="alerts" />}
-        {tab === 'Appointments' && <Appointments key="appts" />}
+      <main className="flex-1 p-6">
+        {/* Remount on page change so each one refetches when you come back to it. */}
+        {page === 'Leads' && <Leads key="leads" />}
+        {page === 'Staff Alerts' && <StaffAlerts key="alerts" />}
+        {page === 'Appointments' && <Appointments key="appts" />}
       </main>
     </div>
   );
