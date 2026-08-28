@@ -16,6 +16,7 @@ services:
       BACKEND_WEBHOOK_URL: http://backend:8000/webhook/inbound
       BACKEND_URL: http://backend:8000
       WHATSAPP_AUTH_DIR: /app/auth
+      LOG_LEVEL: debug   # turn back to info once inbound routing is confirmed
     ports: ["3000:3000"]
     volumes: ["./belaku-whatsapp-gateway/auth:/app/auth"]
     depends_on: [backend]
