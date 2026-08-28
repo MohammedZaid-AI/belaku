@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+from sqlalchemy import DateTime
+
 from app.models import Base
 
 SQL = "\n".join(
@@ -41,6 +43,21 @@ def test_schema_matches():
             assert set(col.type.enums) == expected, f"{name} labels differ"
 
 
+def test_every_timestamp_is_timezone_aware():
+    """A naive timestamp column silently reinterprets whatever instant it is handed —
+    appointments.slot_time especially, where being 5:30 out means a missed visit."""
+    for table, body in re.findall(r"CREATE TABLE (\w+) \((.*?)\n\);", SQL, re.S):
+        for line in body.strip().splitlines():
+            assert not re.search(r"\btimestamp\b(?!tz)", line), f"{table}: {line.strip()!r} is not timestamptz"
+
+    for t in Base.metadata.tables.values():
+        for c in t.columns:
+            if isinstance(c.type, DateTime):
+                assert c.type.timezone, f"{t.name}.{c.name}: DateTime needs timezone=True"
+
+
 if __name__ == "__main__":
-    test_schema_matches()
-    print("schema check ok")
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print(f"ok {name}")
