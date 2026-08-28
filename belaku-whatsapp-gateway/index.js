@@ -3,14 +3,15 @@ import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
 
+import { inboundPayload } from './payload.js';
+
 const PORT = process.env.PORT || 3000;
 const BACKEND_WEBHOOK_URL = process.env.BACKEND_WEBHOOK_URL;
 const BACKEND_URL = process.env.BACKEND_URL;
 const AUTH_DIR = process.env.WHATSAPP_AUTH_DIR || './auth';
 
-const DIRECT_JID = /@(s\.whatsapp\.net|lid)$/;
-
-const log = pino().child({ svc: 'gateway' });
+// LOG_LEVEL=debug to see every message that arrives, including the ones we ignore
+const log = pino({ level: process.env.LOG_LEVEL || 'info' }).child({ svc: 'gateway' });
 let sock = null;
 
 async function connectWhatsApp() {
@@ -30,19 +31,35 @@ async function connectWhatsApp() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    // logged before any filtering: without this, a handler that ignores everything and a
+    // handler that never fires look identical from the outside (both log nothing at all)
+    log.info({ type, count: messages?.length ?? 0 }, 'messages.upsert');
     if (type !== 'notify') return;
+
     for (const m of messages) {
-      if (m.key.fromMe || !m.message) continue;
-      // allowlist: everything else (@g.us groups, @broadcast status, @newsletter) is ignored
-      if (!DIRECT_JID.test(m.key.remoteJid || '')) continue;
-      const payload = {
-        // digits are the human-readable CRM field; jid is what replies must be addressed to
-        // (@lid senders are NOT reachable at `${digits}@s.whatsapp.net`)
-        phone_number: m.key.remoteJid.split('@')[0],
-        jid: m.key.remoteJid,
-        message_text: m.message.conversation || m.message.extendedTextMessage?.text || '',
-      };
-      if (!payload.message_text) continue;
+      let payload;
+      try {
+        payload = inboundPayload(m);
+      } catch (e) {
+        // a throw here would otherwise abort the whole batch with no trace
+        log.error(
+          {
+            err: e.stack,
+            key: m?.key,
+            messageType: typeof m?.message,
+            messageKeys: m?.message ? Object.keys(m.message) : null,
+          },
+          'inboundPayload threw',
+        );
+        continue;
+      }
+      if (!payload) {
+        log.debug(
+          { key: m?.key, messageKeys: m?.message ? Object.keys(m.message) : null },
+          'ignored',
+        );
+        continue;
+      }
       try {
         const r = await fetch(BACKEND_WEBHOOK_URL, {
           method: 'POST',
