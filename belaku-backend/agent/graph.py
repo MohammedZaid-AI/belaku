@@ -4,8 +4,9 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, TypedDict
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from langgraph.graph import END, StateGraph
@@ -31,6 +32,9 @@ MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 FALLBACK_MODEL = "openai/gpt-oss-20b"
 CLINIC_NAME = os.environ.get("CLINIC_NAME", "the clinic")
 DOCTOR = os.environ.get("DEFAULT_DOCTOR", "Dr. Menon")
+# Every patient-facing time is in this zone; the DB stores UTC. Storage and display
+# are different jobs — keep the conversion at the edge, never in the column.
+CLINIC_TZ = ZoneInfo(os.environ.get("CLINIC_TZ", "Asia/Kolkata"))
 
 # Groq speaks the OpenAI wire format.
 client = OpenAI(
@@ -54,10 +58,39 @@ class AgentState(TypedDict, total=False):
     new_stage: LeadStage | None
 
 
-def available_slots(now: datetime | None = None) -> list[datetime]:
-    """Stub calendar. ponytail: hardcoded; swap for the real calendar integration."""
-    base = (now or datetime.now(timezone.utc)).replace(minute=0, second=0, microsecond=0)
-    return [base + timedelta(days=1, hours=3), base + timedelta(days=2, hours=1), base + timedelta(days=3)]
+# Placeholder hours until a real clinic's are known: Mon-Sat, 10:00-19:00 clinic-local.
+OPEN_HOUR, CLOSE_HOUR = 10, 19  # last appointment starts at CLOSE_HOUR - 1
+CLOSED_WEEKDAY = 6  # Sunday
+
+
+def available_slots(now: datetime | None = None, count: int = 3) -> list[datetime]:
+    """Stub calendar: the next open hours, clinic-local. Aware, so storing converts to UTC.
+
+    ponytail: hours only — it does not check existing appointments, so it will happily
+    offer a slot twice. Swap for the real calendar integration before that matters.
+    """
+    local = (now or datetime.now(timezone.utc)).astimezone(CLINIC_TZ)
+    after = local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+
+    slots: list[datetime] = []
+    for day in range(14):  # bounded: two open weeks is far more than `count` needs
+        d = (after + timedelta(days=day)).date()
+        if d.weekday() == CLOSED_WEEKDAY:
+            continue
+        for hour in range(OPEN_HOUR, CLOSE_HOUR):
+            slot = datetime.combine(d, time(hour), tzinfo=CLINIC_TZ)
+            if slot >= after:
+                slots.append(slot)
+                if len(slots) == count:
+                    return slots
+    return slots
+
+
+def _fmt_slot(slot: datetime) -> str:
+    """Patient-facing times are always clinic-local. Formatting an aware datetime
+    without this prints whatever zone it happens to carry — a UTC slot rendered as
+    "08:00 PM" reads as 8pm to the patient but is 1:30am for the clinic."""
+    return f"{slot.astimezone(CLINIC_TZ):%a %d %b, %I:%M %p}"
 
 
 # Strict schemas are enforced server-side, so the model cannot emit invalid JSON.
@@ -246,7 +279,7 @@ def handle_booking(state: AgentState) -> AgentState:
     picked = re.fullmatch(r"\D*([123])\D*", state["message_text"].strip())
 
     if not picked:
-        listing = "\n".join(f"{i}. {s:%a %d %b, %I:%M %p}" for i, s in enumerate(slots, 1))
+        listing = "\n".join(f"{i}. {_fmt_slot(s)}" for i, s in enumerate(slots, 1))
         slot_msg = prompts.SLOTS_MESSAGE.format(doctor=DOCTOR, slots=listing)
         prior = state.get("reply")
         return {"reply": f"{prior}\n\n{slot_msg}" if prior else slot_msg}
@@ -254,7 +287,7 @@ def handle_booking(state: AgentState) -> AgentState:
     slot = slots[int(picked.group(1)) - 1]
     session.add(Appointment(lead_id=lead.id, doctor_name=DOCTOR, slot_time=slot))
     return {
-        "reply": prompts.BOOKING_CONFIRMED.format(doctor=DOCTOR, slot=f"{slot:%a %d %b, %I:%M %p}"),
+        "reply": prompts.BOOKING_CONFIRMED.format(doctor=DOCTOR, slot=_fmt_slot(slot)),
         "new_stage": LeadStage.booked,
     }
 

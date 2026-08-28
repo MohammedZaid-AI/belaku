@@ -9,6 +9,7 @@ import io
 import json
 import logging
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from sqlalchemy import create_engine, select
@@ -241,6 +242,88 @@ def test_slot_pick_books_appointment():
         assert lead.stage is LeadStage.booked and "Booked" in reply
         audit = s.scalar(select(StageAudit).where(StageAudit.lead_id == lead.id))
         assert audit.to_stage is LeadStage.booked
+
+
+def test_slot_is_stored_as_a_utc_instant_not_clinic_wall_clock():
+    """8:00 PM at an Asia/Kolkata clinic is 14:30 UTC. The patient must read 8 PM and
+    the column must hold the instant.
+
+    Regression: slots were generated in UTC and then formatted with %I:%M %p as if they
+    were local, so WhatsApp offered "Sat 29 Aug, 08:00 PM" for what the dashboard
+    correctly showed as 01:30 AM the next day.
+    """
+    # formatting is where the bug actually lived — a UTC instant must print clinic-local
+    assert agent._fmt_slot(datetime(2026, 8, 29, 14, 30, tzinfo=timezone.utc)) == "Sat 29 Aug, 08:00 PM"
+
+    eight_pm_ist = datetime(2026, 8, 29, 20, 0, tzinfo=agent.CLINIC_TZ)
+    with Session(engine) as s:
+        lead = new_lead(s, "9008")
+        lead.stage = LeadStage.qualified
+        real_slots = agent.available_slots
+        agent.available_slots = lambda *a, **k: [eight_pm_ist]
+        try:
+            fake_llm({"intent": "reschedule_request", "medical": False})
+            reply = agent.run(s, lead, "1")
+        finally:
+            agent.available_slots = real_slots
+
+        # Read the pending object, not a round trip: SQLite has no timestamptz, so it
+        # stores the wall clock and drops the offset. What we can pin here is the value
+        # the agent hands the ORM — aware, and the right instant. test_schema.py's
+        # test_every_timestamp_is_timezone_aware covers the other half, that the real
+        # column is timestamptz, and Postgres converts aware -> UTC by definition.
+        appt = next(o for o in s.new if isinstance(o, Appointment))
+        assert appt.slot_time.utcoffset() is not None, appt.slot_time
+        assert appt.slot_time.astimezone(timezone.utc) == datetime(
+            2026, 8, 29, 14, 30, tzinfo=timezone.utc
+        ), appt.slot_time
+        assert "Sat 29 Aug, 08:00 PM" in reply, reply
+
+
+def test_offered_slots_are_listed_in_clinic_time():
+    """The listing and the confirmation must agree; both go to the patient."""
+    # Fri 17:00 IST -> the rest of Friday, then Saturday. Never a UTC wall clock.
+    slots = agent.available_slots(datetime(2026, 8, 28, 11, 30, tzinfo=timezone.utc))
+    assert all(s.utcoffset() == agent.CLINIC_TZ.utcoffset(s) for s in slots), slots
+    assert [agent._fmt_slot(s) for s in slots] == [
+        "Fri 28 Aug, 06:00 PM",
+        "Sat 29 Aug, 10:00 AM",
+        "Sat 29 Aug, 11:00 AM",
+    ]
+
+    with Session(engine) as s:
+        lead = new_lead(s, "9010")
+        lead.stage = LeadStage.qualified
+        real_slots = agent.available_slots
+        agent.available_slots = lambda *a, **k: slots  # pin it: real `now` moves mid-test
+        try:
+            fake_llm({"intent": "reschedule_request", "medical": False})
+            reply = agent.run(s, lead, "what times do you have?")
+        finally:
+            agent.available_slots = real_slots
+
+    for slot in slots:
+        assert agent._fmt_slot(slot) in reply, (slot, reply)
+
+
+def test_slots_fall_inside_clinic_hours_and_skip_sundays():
+    """Mon-Sat 10:00-19:00 IST. The stub used to offer 1 AM appointments."""
+    # Sat 29 Aug 2026, 16:40 IST: two slots left that day, then straight to Monday
+    saturday_afternoon = datetime(2026, 8, 29, 11, 10, tzinfo=timezone.utc)
+    assert [agent._fmt_slot(s) for s in agent.available_slots(saturday_afternoon)] == [
+        "Sat 29 Aug, 05:00 PM",
+        "Sat 29 Aug, 06:00 PM",  # 18:00 is the last start: a visit ends by 7 PM
+        "Mon 31 Aug, 10:00 AM",  # Sunday skipped entirely
+    ]
+
+    # sweep a full week of start times: nothing may land outside opening hours
+    start = datetime(2026, 8, 24, tzinfo=timezone.utc)
+    for hours in range(0, 24 * 7, 3):
+        for slot in agent.available_slots(start + timedelta(hours=hours), count=5):
+            local = slot.astimezone(agent.CLINIC_TZ)
+            assert local.weekday() != 6, local
+            assert agent.OPEN_HOUR <= local.hour < agent.CLOSE_HOUR, local
+            assert (local.minute, local.second) == (0, 0), local
 
 
 def test_garbled_model_output_hands_off_to_staff():
