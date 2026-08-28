@@ -84,3 +84,11 @@ Booked — {doctor} on {slot}. See you then! Reply here if anything changes."""
 
 STAFF_CALLBACK = """\
 Thanks for reaching out. Our team will call you back shortly."""
+
+# Automated nudges — see app/followup.py. Two only, then the lead is dropped.
+FOLLOW_UP_FIRST = """\
+Hi {name}, just checking in — would you like to book your visit?"""
+
+FOLLOW_UP_SECOND = """\
+Hi {name}, we're still holding time for you. Reply here whenever you're ready \
+and we'll get you booked."""

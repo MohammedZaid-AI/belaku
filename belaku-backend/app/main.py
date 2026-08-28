@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import Depends, FastAPI
@@ -8,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from agent import graph as agent
+from app import followup
 from app.db import get_session
 from app.models import Conversation, Lead, LeadSource, MessageDirection
 
@@ -17,7 +20,15 @@ log = logging.getLogger("belaku")
 GATEWAY_SEND_URL = os.environ.get("GATEWAY_SEND_URL", "http://gateway:3000/send")
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://gateway:3000")
 
-app = FastAPI(title="Belaku Backend")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(followup.loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="Belaku Backend", lifespan=lifespan)
 
 
 class InboundMessage(BaseModel):
