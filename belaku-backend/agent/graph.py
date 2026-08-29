@@ -19,8 +19,10 @@ from app.models import (
     Appointment,
     ChangedBy,
     Conversation,
+    Doctor,
     Lead,
     LeadStage,
+    MessageDirection,
     StaffAlert,
     StageAudit,
 )
@@ -63,11 +65,20 @@ OPEN_HOUR, CLOSE_HOUR = 10, 19  # last appointment starts at CLOSE_HOUR - 1
 CLOSED_WEEKDAY = 6  # Sunday
 
 
-def available_slots(now: datetime | None = None, count: int = 3) -> list[datetime]:
+def active_doctors(session: Session) -> list[Doctor]:
+    """Bookable doctors, oldest first so the numbering a patient sees is stable."""
+    return list(session.scalars(select(Doctor).where(Doctor.active.is_(True)).order_by(Doctor.id)))
+
+
+def available_slots(
+    now: datetime | None = None, count: int = 3, doctor_id: int | None = None
+) -> list[datetime]:
     """Stub calendar: the next open hours, clinic-local. Aware, so storing converts to UTC.
 
-    ponytail: hours only — it does not check existing appointments, so it will happily
-    offer a slot twice. Swap for the real calendar integration before that matters.
+    ponytail: every doctor currently keeps the same hours and no existing appointments
+    are consulted, so doctor_id changes nothing about the result yet — it is threaded
+    through so the caller commits to a doctor before slots are offered. Per-doctor
+    calendars and double-booking checks land with the conflict work.
     """
     local = (now or datetime.now(timezone.utc)).astimezone(CLINIC_TZ)
     after = local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
@@ -272,35 +283,99 @@ def handle_new_inquiry(state: AgentState) -> AgentState:
     }
 
 
+def _last_outbound(session: Session, lead_id: int) -> str:
+    """What we asked the patient last.
+
+    ponytail: the graph has no checkpointer, so "which question is this answering?"
+    is read back off the transcript. Give leads a pending_question column, or turn on
+    a LangGraph checkpointer, if this ever needs to survive more than one question.
+    """
+    return (
+        session.scalar(
+            select(Conversation.message_text)
+            .where(
+                Conversation.lead_id == lead_id,
+                Conversation.direction == MessageDirection.outbound,
+            )
+            .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+            .limit(1)
+        )
+        or ""
+    )
+
+
+def _pick(message_text: str, upper: int) -> int | None:
+    """A bare '1'..'N' and nothing else. ponytail: add NL parsing when patients type dates."""
+    m = re.fullmatch(r"\D*(\d+)\D*", message_text.strip())
+    n = int(m.group(1)) if m else 0
+    return n - 1 if 1 <= n <= upper else None
+
+
 def handle_booking(state: AgentState) -> AgentState:
     session, lead = state["session"], _lead(state)
-    slots = available_slots()
-    # ponytail: only bare "1"/"2"/"3" counts as a pick; add NL slot parsing when patients type dates
-    picked = re.fullmatch(r"\D*([123])\D*", state["message_text"].strip())
+    doctors = active_doctors(session)
+    last = _last_outbound(session, lead.id)
+    prior = state.get("reply")
 
-    if not picked:
+    def send(body: str) -> AgentState:
+        return {"reply": f"{prior}\n\n{body}" if prior else body}
+
+    if not doctors:
+        # ponytail: falls back to the single configured doctor so an empty table cannot
+        # block bookings. Remove once the doctors table is the only source.
+        doctor, doctor_id = DOCTOR, None
+    elif len(doctors) == 1:
+        doctor, doctor_id = doctors[0].name, doctors[0].id  # one doctor: never ask
+    else:
+        if prompts.DOCTOR_ASK in last:
+            chosen = _pick(state["message_text"], len(doctors))
+        else:
+            # the slot listing names the doctor it was for — that choice still stands,
+            # so picking a slot does not send the patient back to the doctor question
+            chosen = next((i for i, d in enumerate(doctors) if d.name in last), None)
+        if chosen is None:
+            listing = "\n".join(
+                f"{i}. {d.name}" + (f" — {d.specialty}" if d.specialty else "")
+                for i, d in enumerate(doctors, 1)
+            )
+            return send(prompts.DOCTOR_CHOICE.format(doctors=listing))
+        doctor, doctor_id = doctors[chosen].name, doctors[chosen].id
+
+    slots = available_slots(doctor_id=doctor_id)
+    # A number right after the doctor question answered *that*, so offer slots rather
+    # than reading it as a slot pick.
+    picked = None if prompts.DOCTOR_ASK in last else _pick(state["message_text"], len(slots))
+
+    if picked is None:
         listing = "\n".join(f"{i}. {_fmt_slot(s)}" for i, s in enumerate(slots, 1))
-        slot_msg = prompts.SLOTS_MESSAGE.format(doctor=DOCTOR, slots=listing)
-        prior = state.get("reply")
-        return {"reply": f"{prior}\n\n{slot_msg}" if prior else slot_msg}
+        return send(prompts.SLOTS_MESSAGE.format(doctor=doctor, slots=listing))
 
-    slot = slots[int(picked.group(1)) - 1]
-    session.add(Appointment(lead_id=lead.id, doctor_name=DOCTOR, slot_time=slot))
+    slot = slots[picked]
+    session.add(
+        Appointment(lead_id=lead.id, doctor_id=doctor_id, doctor_name=doctor, slot_time=slot)
+    )
     return {
-        "reply": prompts.BOOKING_CONFIRMED.format(doctor=DOCTOR, slot=_fmt_slot(slot)),
+        "reply": prompts.BOOKING_CONFIRMED.format(doctor=doctor, slot=_fmt_slot(slot)),
         "new_stage": LeadStage.booked,
     }
 
 
 def handle_unclear(state: AgentState) -> AgentState:
-    """Never answers. Logs for staff and sends the callback line."""
-    if not state.get("escalated"):  # one open alert per lead, not one per message
-        reason = state.get("alert_reason") or (
-            "medical question — needs a human"
-            if state.get("medical")
-            else f"{state.get('intent')} — needs a human"
-        )
-        state["session"].add(StaffAlert(lead_id=state["lead_id"], reason=reason))
+    """Never answers. Logs for staff and sends a callback line.
+
+    `escalated` is set by classify_intent when an alert was already open *before* this
+    message, so it is exactly the first-vs-subsequent test: still one alert per lead,
+    now with an acknowledgment instead of the same canned line over and over.
+    """
+    if state.get("escalated"):
+        return {"reply": prompts.STAFF_CALLBACK_REPEAT}
+
+    reason = state.get("alert_reason") or (
+        "medical question — needs a human"
+        if state.get("medical")
+        else f"{state.get('intent')} — needs a human"
+    )
+    state["session"].add(StaffAlert(lead_id=state["lead_id"], reason=reason))
     return {"reply": prompts.STAFF_CALLBACK}
 
 

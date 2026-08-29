@@ -17,7 +17,18 @@ from sqlalchemy.orm import Session
 
 from agent import graph as agent
 from agent import prompts
-from app.models import Appointment, Base, Lead, LeadSource, LeadStage, StaffAlert, StageAudit
+from app.models import (
+    Appointment,
+    Base,
+    Conversation,
+    Doctor,
+    Lead,
+    LeadSource,
+    LeadStage,
+    MessageDirection,
+    StaffAlert,
+    StageAudit,
+)
 
 REAL_JSON_CALL = agent._json_call  # other tests monkeypatch it away
 
@@ -159,9 +170,10 @@ def test_medical_escalation_holds_until_staff_resolve():
         fake_llm({"intent": "new_inquiry", "medical": True})
         assert agent.run(s, lead, "severe headache for three days") == prompts.STAFF_CALLBACK
 
-        # a slot pick, which would book if it ever reached handle_booking
+        # a slot pick, which would book if it ever reached handle_booking. Held by the
+        # latch, and acknowledged rather than repeating the first line verbatim.
         fake_llm({"intent": "reschedule_request", "medical": False})
-        assert agent.run(s, lead, "1") == prompts.STAFF_CALLBACK
+        assert agent.run(s, lead, "1") == prompts.STAFF_CALLBACK_REPEAT
         s.commit()
 
         assert s.scalar(select(Appointment).where(Appointment.lead_id == lead.id)) is None
@@ -177,6 +189,37 @@ def test_medical_escalation_holds_until_staff_resolve():
             {"reply": "May I have your name?", "name": None, "complete": False},
         )
         assert "your name" in agent.run(s, lead, "still on for a cleaning?")
+
+
+def test_escalated_follow_ups_are_acknowledged_not_repeated():
+    """The same canned line on every message reads as broken to a real patient."""
+    assert prompts.STAFF_CALLBACK != prompts.STAFF_CALLBACK_REPEAT
+
+    with Session(engine) as s:
+        lead = new_lead(s, "9030")
+        fake_llm({"intent": "new_inquiry", "medical": True})
+        assert agent.run(s, lead, "I have a severe headache") == prompts.STAFF_CALLBACK
+
+        # every later message is acknowledged, and still never answered
+        for follow_up in ("Are there doctors available?", "Hey, I wanted an appointment", "1"):
+            fake_llm({"intent": "reschedule_request", "medical": False})
+            assert agent.run(s, lead, follow_up) == prompts.STAFF_CALLBACK_REPEAT, follow_up
+        s.commit()
+
+        # still one alert, still no booking: the latch itself is unchanged
+        alerts = s.scalars(select(StaffAlert).where(StaffAlert.lead_id == lead.id)).all()
+        assert len(alerts) == 1
+        assert s.scalar(select(Appointment).where(Appointment.lead_id == lead.id)) is None
+        assert lead.stage is LeadStage.new
+
+        alerts[0].resolved = True  # staff handled it — normal intake resumes
+        fake_llm(
+            {"intent": "new_inquiry", "medical": False},
+            {"reply": "Welcome back! May I have your name?", "name": None, "complete": False},
+        )
+        resumed = agent.run(s, lead, "so about that appointment")
+        assert "your name" in resumed
+        assert resumed not in (prompts.STAFF_CALLBACK, prompts.STAFF_CALLBACK_REPEAT)
 
 
 def test_bare_greeting_is_new_inquiry_not_unclear():
@@ -324,6 +367,105 @@ def test_slots_fall_inside_clinic_hours_and_skip_sundays():
             assert local.weekday() != 6, local
             assert agent.OPEN_HOUR <= local.hour < agent.CLOSE_HOUR, local
             assert (local.minute, local.second) == (0, 0), local
+
+
+def add_doctors(session, *names):
+    docs = [Doctor(name=n, specialty="Dentistry") for n in names]
+    session.add_all(docs)
+    session.flush()
+    return docs
+
+
+def said(session, lead, text):
+    """Record what the bot last asked — handle_booking reads it back off the transcript."""
+    session.add(
+        Conversation(lead_id=lead.id, direction=MessageDirection.outbound, message_text=text)
+    )
+    session.flush()
+
+
+def test_one_active_doctor_is_never_asked_about():
+    """Single-doctor clinics must not get an extra round trip."""
+    with Session(engine) as s:
+        only = add_doctors(s, "Dr. Menon")[0]
+        lead = new_lead(s, "9020")
+        lead.stage = LeadStage.qualified
+
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        reply = agent.run(s, lead, "what times are free?")
+        assert prompts.DOCTOR_ASK not in reply, reply
+        assert "Dr. Menon" in reply and "Reply with 1, 2 or 3" in reply
+
+        said(s, lead, reply)
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        confirm = agent.run(s, lead, "2")
+
+        appt = next(o for o in s.new if isinstance(o, Appointment))
+        assert appt.doctor_id == only.id and appt.doctor_name == "Dr. Menon"
+        assert "Booked" in confirm
+        s.rollback()
+
+
+def test_multiple_doctors_are_offered_then_remembered():
+    with Session(engine) as s:
+        menon, rao = add_doctors(s, "Dr. Menon", "Dr. Rao")
+        lead = new_lead(s, "9021")
+        lead.stage = LeadStage.qualified
+
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        ask = agent.run(s, lead, "id like to book")
+        assert prompts.DOCTOR_ASK in ask, ask
+        assert "1. Dr. Menon" in ask and "2. Dr. Rao" in ask
+        assert "Reply with 1, 2 or 3" not in ask, "slots must not be offered before a doctor"
+
+        # "2" answers the doctor question, not a slot: slots come next, for Dr. Rao
+        said(s, lead, ask)
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        slots_msg = agent.run(s, lead, "2")
+        assert "Dr. Rao" in slots_msg and "Reply with 1, 2 or 3" in slots_msg
+        assert not any(isinstance(o, Appointment) for o in s.new), "picked a doctor, not a slot"
+
+        # now the same bare number means a slot, and the doctor choice still stands
+        said(s, lead, slots_msg)
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        confirm = agent.run(s, lead, "1")
+
+        appt = next(o for o in s.new if isinstance(o, Appointment))
+        assert (appt.doctor_id, appt.doctor_name) == (rao.id, "Dr. Rao"), "must not revert to the first doctor"
+        assert appt.doctor_id != menon.id
+        assert appt.slot_time == agent.available_slots(doctor_id=rao.id)[0]
+        assert "Dr. Rao" in confirm
+        s.rollback()
+
+
+def test_inactive_doctors_are_not_offered():
+    with Session(engine) as s:
+        menon, retired = add_doctors(s, "Dr. Menon", "Dr. Gone")
+        retired.active = False
+        s.flush()
+        lead = new_lead(s, "9022")
+        lead.stage = LeadStage.qualified
+
+        assert [d.id for d in agent.active_doctors(s)] == [menon.id]
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        reply = agent.run(s, lead, "book me in")
+
+        # one *active* doctor, so no question and no mention of the inactive one
+        assert prompts.DOCTOR_ASK not in reply and "Dr. Gone" not in reply, reply
+        s.rollback()
+
+
+def test_available_slots_scopes_to_the_given_doctor():
+    with Session(engine) as s:
+        menon, rao = add_doctors(s, "Dr. Menon", "Dr. Rao")
+        now = datetime(2026, 8, 28, 11, 30, tzinfo=timezone.utc)
+        # ponytail-documented: identical hours per doctor until per-doctor calendars land,
+        # so this pins the contract (accepts and honours doctor_id) rather than a difference
+        assert agent.available_slots(now, doctor_id=menon.id) == agent.available_slots(
+            now, doctor_id=rao.id
+        )
+        assert agent.available_slots(now, doctor_id=rao.id) == agent.available_slots(now)
+        s.rollback()
 
 
 def test_garbled_model_output_hands_off_to_staff():

@@ -73,6 +73,19 @@ When complete=true, your reply should say you're checking available slots.
 )
 
 # Static copy — no LLM involved.
+
+# Asked only when more than one doctor is active. DOCTOR_ASK must stay a substring of
+# DOCTOR_CHOICE: graph.py looks for it in the last outbound message to tell "which
+# doctor?" apart from "which slot?" when the patient replies with a bare number.
+DOCTOR_ASK = "Who would you like to see?"
+DOCTOR_CHOICE = (
+    DOCTOR_ASK
+    + """
+{doctors}
+
+Reply with the number of your choice."""
+)
+
 SLOTS_MESSAGE = """\
 Here are the next available slots with {doctor}:
 {slots}
@@ -84,6 +97,12 @@ Booked — {doctor} on {slot}. See you then! Reply here if anything changes."""
 
 STAFF_CALLBACK = """\
 Thanks for reaching out. Our team will call you back shortly."""
+
+# Sent for every further message while the same alert is still open. Acknowledges the
+# new message without answering it — the lead stays with staff either way.
+STAFF_CALLBACK_REPEAT = """\
+We've already flagged your message for our team and they'll call you back shortly. \
+If there's anything more you'd like to share in the meantime, feel free."""
 
 # Automated nudges — see app/followup.py. Two only, then the lead is dropped.
 FOLLOW_UP_FIRST = """\
