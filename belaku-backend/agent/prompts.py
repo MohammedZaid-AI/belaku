@@ -95,6 +95,15 @@ Reply with 1, 2 or 3 to confirm."""
 BOOKING_CONFIRMED = """\
 Booked — {doctor} on {slot}. See you then! Reply here if anything changes."""
 
+# The slot was confirmed by someone else between us offering it and this patient
+# picking it. Prepended to a fresh listing, never sent on its own.
+SLOT_TAKEN = """\
+Sorry — {slot} was just taken."""
+
+NO_SLOTS = """\
+Sorry, {doctor} has no free slots at the moment. Our team will call you back to \
+arrange a time."""
+
 STAFF_CALLBACK = """\
 Thanks for reaching out. Our team will call you back shortly."""
 

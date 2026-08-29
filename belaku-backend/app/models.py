@@ -126,11 +126,26 @@ class Conversation(Base):
     __table_args__ = (Index("idx_conversations_lead_id", "lead_id", "created_at"),)
 
 
+class Doctor(Base):
+    __tablename__ = "doctors"
+
+    id: Mapped[int] = _pk()
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    specialty: Mapped[str | None] = mapped_column(String)
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = _created_at()
+
+
 class Appointment(Base):
     __tablename__ = "appointments"
 
     id: Mapped[int] = _pk()
     lead_id: Mapped[int] = _lead_fk()
+    # doctor_name is kept in step with doctor_id on new bookings; rows created before
+    # the doctors table have only the name.
+    doctor_id: Mapped[int | None] = mapped_column(_ID, ForeignKey("doctors.id"))
     doctor_name: Mapped[str] = mapped_column(String, nullable=False)
     slot_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[AppointmentStatus] = mapped_column(
@@ -142,7 +157,21 @@ class Appointment(Base):
 
     lead: Mapped[Lead] = relationship(back_populates="appointments")
 
-    __table_args__ = (Index("idx_appointments_lead_id", "lead_id"),)
+    # See migrations/004_slot_uniqueness.sql. Partial so cancelled rows free the slot and
+    # pre-doctors rows (doctor_id NULL) are exempt. Both dialects are given the predicate
+    # so the tests exercise the same guarantee production has.
+    __table_args__ = (
+        Index("idx_appointments_lead_id", "lead_id"),
+        Index("idx_appointments_doctor_id", "doctor_id"),
+        Index(
+            "appointments_doctor_slot_unique",
+            "doctor_id",
+            "slot_time",
+            unique=True,
+            postgresql_where=text("doctor_id IS NOT NULL AND status <> 'cancelled'"),
+            sqlite_where=text("doctor_id IS NOT NULL AND status <> 'cancelled'"),
+        ),
+    )
 
 
 class StageAudit(Base):

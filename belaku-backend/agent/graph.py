@@ -12,11 +12,13 @@ from dotenv import load_dotenv
 from langgraph.graph import END, StateGraph
 from openai import BadRequestError, NotFoundError, OpenAI
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from agent import prompts
 from app.models import (
     Appointment,
+    AppointmentStatus,
     ChangedBy,
     Conversation,
     Doctor,
@@ -70,31 +72,63 @@ def active_doctors(session: Session) -> list[Doctor]:
     return list(session.scalars(select(Doctor).where(Doctor.active.is_(True)).order_by(Doctor.id)))
 
 
-def available_slots(
-    now: datetime | None = None, count: int = 3, doctor_id: int | None = None
-) -> list[datetime]:
-    """Stub calendar: the next open hours, clinic-local. Aware, so storing converts to UTC.
+def _instant(ts: datetime) -> datetime:
+    """One comparable instant, whatever the driver hands back.
 
-    ponytail: every doctor currently keeps the same hours and no existing appointments
-    are consulted, so doctor_id changes nothing about the result yet — it is threaded
-    through so the caller commits to a doctor before slots are offered. Per-doctor
-    calendars and double-booking checks land with the conflict work.
+    Postgres returns aware UTC. SQLite has no timestamptz and returns the clinic-local
+    wall clock we wrote, tzinfo stripped — so a naive value is clinic-local here. (This
+    is the opposite of followup._aware, which reads naive created_at values as UTC
+    because that is what those columns were written from.)
     """
+    return (ts if ts.tzinfo else ts.replace(tzinfo=CLINIC_TZ)).astimezone(timezone.utc)
+
+
+def _open_hours(now: datetime | None, limit: int) -> list[datetime]:
+    """Business-hours candidates, clinic-local and aware. Says nothing about bookings."""
     local = (now or datetime.now(timezone.utc)).astimezone(CLINIC_TZ)
     after = local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
 
-    slots: list[datetime] = []
-    for day in range(14):  # bounded: two open weeks is far more than `count` needs
+    out: list[datetime] = []
+    for day in range(14):  # bounded: two open weeks is far more than `limit` needs
         d = (after + timedelta(days=day)).date()
         if d.weekday() == CLOSED_WEEKDAY:
             continue
         for hour in range(OPEN_HOUR, CLOSE_HOUR):
             slot = datetime.combine(d, time(hour), tzinfo=CLINIC_TZ)
             if slot >= after:
-                slots.append(slot)
-                if len(slots) == count:
-                    return slots
-    return slots
+                out.append(slot)
+                if len(out) == limit:
+                    return out
+    return out
+
+
+def available_slots(
+    session: Session, doctor_id: int | None = None, now: datetime | None = None, count: int = 3
+) -> list[datetime]:
+    """The doctor's next free hours, clinic-local. Aware, so storing converts to UTC.
+
+    Filtering here is a courtesy, not the guarantee: two patients can both be offered a
+    slot before either confirms. appointments_doctor_slot_unique is what actually stops
+    the double booking — see handle_booking.
+
+    ponytail: still one shared set of opening hours for every doctor, and it looks at a
+    fixed window of candidates. Per-doctor hours belong in the real calendar integration.
+    """
+    candidates = _open_hours(now, count * 6)  # room to skip a run of booked hours
+    if doctor_id is None:
+        return candidates[:count]
+
+    taken = {
+        _instant(t)
+        for t in session.scalars(
+            select(Appointment.slot_time).where(
+                Appointment.doctor_id == doctor_id,
+                Appointment.status != AppointmentStatus.cancelled,
+                Appointment.slot_time.in_(candidates),
+            )
+        )
+    }
+    return [c for c in candidates if _instant(c) not in taken][:count]
 
 
 def _fmt_slot(slot: datetime) -> str:
@@ -341,19 +375,38 @@ def handle_booking(state: AgentState) -> AgentState:
             return send(prompts.DOCTOR_CHOICE.format(doctors=listing))
         doctor, doctor_id = doctors[chosen].name, doctors[chosen].id
 
-    slots = available_slots(doctor_id=doctor_id)
+    slots = available_slots(session, doctor_id=doctor_id)
     # A number right after the doctor question answered *that*, so offer slots rather
     # than reading it as a slot pick.
     picked = None if prompts.DOCTOR_ASK in last else _pick(state["message_text"], len(slots))
 
+    def offer(preamble: str = "") -> AgentState:
+        fresh = available_slots(session, doctor_id=doctor_id)
+        if not fresh:
+            return send(prompts.NO_SLOTS.format(doctor=doctor))
+        listing = "\n".join(f"{i}. {_fmt_slot(s)}" for i, s in enumerate(fresh, 1))
+        body = prompts.SLOTS_MESSAGE.format(doctor=doctor, slots=listing)
+        return send(f"{preamble}\n\n{body}" if preamble else body)
+
     if picked is None:
-        listing = "\n".join(f"{i}. {_fmt_slot(s)}" for i, s in enumerate(slots, 1))
-        return send(prompts.SLOTS_MESSAGE.format(doctor=doctor, slots=listing))
+        return offer()
 
     slot = slots[picked]
-    session.add(
-        Appointment(lead_id=lead.id, doctor_id=doctor_id, doctor_name=doctor, slot_time=slot)
-    )
+    try:
+        # A savepoint, not the outer transaction: a losing race must not discard the
+        # inbound message the caller already recorded.
+        with session.begin_nested():
+            session.add(
+                Appointment(
+                    lead_id=lead.id, doctor_id=doctor_id, doctor_name=doctor, slot_time=slot
+                )
+            )
+            session.flush()
+    except IntegrityError:
+        # Someone confirmed this slot between us offering it and them picking it.
+        log.info("slot %s for doctor %s taken mid-booking; re-offering", slot, doctor_id)
+        return offer(prompts.SLOT_TAKEN.format(slot=_fmt_slot(slot)))
+
     return {
         "reply": prompts.BOOKING_CONFIRMED.format(doctor=doctor, slot=_fmt_slot(slot)),
         "new_stage": LeadStage.booked,

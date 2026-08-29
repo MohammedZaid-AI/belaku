@@ -13,12 +13,15 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import Session
 
 from agent import graph as agent
 from agent import prompts
 from app.models import (
     Appointment,
+    AppointmentStatus,
     Base,
     Conversation,
     Doctor,
@@ -60,6 +63,14 @@ def _choice(content, finish_reason="stop"):
 
 engine = create_engine("sqlite://")
 Base.metadata.create_all(engine)
+
+
+def own_engine():
+    """A private database. For tests that must commit — the shared one is kept clean by
+    rollback, and a stray commit leaks doctors into every test that runs after it."""
+    e = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(e)
+    return e
 
 
 def fake_llm(*replies):
@@ -143,6 +154,11 @@ def test_groq_400_logs_failed_generation():
         with _captured_logs() as logs:
             assert REAL_JSON_CALL("SYS", "USER", schema=agent.CLASSIFY_SCHEMA) == {}
     assert "<<raw model text>>" in logs.getvalue()
+
+
+def booked(session, lead):
+    """The lead's appointments. Flushed by handle_booking's savepoint, so not in session.new."""
+    return session.scalars(select(Appointment).where(Appointment.lead_id == lead.id)).all()
 
 
 def new_lead(session, phone="911"):
@@ -279,7 +295,7 @@ def test_slot_pick_books_appointment():
         reply = agent.run(s, lead, "2")
 
         appt = s.scalar(select(Appointment).where(Appointment.lead_id == lead.id))
-        expected = agent.available_slots()[1]
+        expected = agent.available_slots(s)[1]
         # sqlite drops tzinfo; compare wall clock
         assert appt is not None and appt.slot_time.replace(tzinfo=None) == expected.replace(tzinfo=None)
         assert lead.stage is LeadStage.booked and "Booked" in reply
@@ -310,14 +326,14 @@ def test_slot_is_stored_as_a_utc_instant_not_clinic_wall_clock():
         finally:
             agent.available_slots = real_slots
 
-        # Read the pending object, not a round trip: SQLite has no timestamptz, so it
-        # stores the wall clock and drops the offset. What we can pin here is the value
-        # the agent hands the ORM — aware, and the right instant. test_schema.py's
-        # test_every_timestamp_is_timezone_aware covers the other half, that the real
-        # column is timestamptz, and Postgres converts aware -> UTC by definition.
-        appt = next(o for o in s.new if isinstance(o, Appointment))
-        assert appt.slot_time.utcoffset() is not None, appt.slot_time
-        assert appt.slot_time.astimezone(timezone.utc) == datetime(
+        # SQLite has no timestamptz: it stores the wall clock and drops the offset, and
+        # the savepoint commit expires the object, so the read-back is naive here. Two
+        # halves instead: the agent hands the ORM an *aware* value (below), and
+        # test_schema.py::test_every_timestamp_is_timezone_aware pins the real column as
+        # timestamptz — Postgres converts aware -> UTC by definition.
+        assert all(sl.utcoffset() is not None for sl in agent.available_slots(s))
+        (appt,) = booked(s, lead)
+        assert agent._instant(appt.slot_time) == datetime(
             2026, 8, 29, 14, 30, tzinfo=timezone.utc
         ), appt.slot_time
         assert "Sat 29 Aug, 08:00 PM" in reply, reply
@@ -325,16 +341,16 @@ def test_slot_is_stored_as_a_utc_instant_not_clinic_wall_clock():
 
 def test_offered_slots_are_listed_in_clinic_time():
     """The listing and the confirmation must agree; both go to the patient."""
-    # Fri 17:00 IST -> the rest of Friday, then Saturday. Never a UTC wall clock.
-    slots = agent.available_slots(datetime(2026, 8, 28, 11, 30, tzinfo=timezone.utc))
-    assert all(s.utcoffset() == agent.CLINIC_TZ.utcoffset(s) for s in slots), slots
-    assert [agent._fmt_slot(s) for s in slots] == [
-        "Fri 28 Aug, 06:00 PM",
-        "Sat 29 Aug, 10:00 AM",
-        "Sat 29 Aug, 11:00 AM",
-    ]
-
     with Session(engine) as s:
+        # Fri 17:00 IST -> the rest of Friday, then Saturday. Never a UTC wall clock.
+        slots = agent.available_slots(s, now=datetime(2026, 8, 28, 11, 30, tzinfo=timezone.utc))
+        assert all(sl.utcoffset() == agent.CLINIC_TZ.utcoffset(sl) for sl in slots), slots
+        assert [agent._fmt_slot(sl) for sl in slots] == [
+            "Fri 28 Aug, 06:00 PM",
+            "Sat 29 Aug, 10:00 AM",
+            "Sat 29 Aug, 11:00 AM",
+        ]
+
         lead = new_lead(s, "9010")
         lead.stage = LeadStage.qualified
         real_slots = agent.available_slots
@@ -351,22 +367,23 @@ def test_offered_slots_are_listed_in_clinic_time():
 
 def test_slots_fall_inside_clinic_hours_and_skip_sundays():
     """Mon-Sat 10:00-19:00 IST. The stub used to offer 1 AM appointments."""
-    # Sat 29 Aug 2026, 16:40 IST: two slots left that day, then straight to Monday
-    saturday_afternoon = datetime(2026, 8, 29, 11, 10, tzinfo=timezone.utc)
-    assert [agent._fmt_slot(s) for s in agent.available_slots(saturday_afternoon)] == [
-        "Sat 29 Aug, 05:00 PM",
-        "Sat 29 Aug, 06:00 PM",  # 18:00 is the last start: a visit ends by 7 PM
-        "Mon 31 Aug, 10:00 AM",  # Sunday skipped entirely
-    ]
+    with Session(engine) as s:
+        # Sat 29 Aug 2026, 16:40 IST: two slots left that day, then straight to Monday
+        saturday_afternoon = datetime(2026, 8, 29, 11, 10, tzinfo=timezone.utc)
+        assert [agent._fmt_slot(x) for x in agent.available_slots(s, now=saturday_afternoon)] == [
+            "Sat 29 Aug, 05:00 PM",
+            "Sat 29 Aug, 06:00 PM",  # 18:00 is the last start: a visit ends by 7 PM
+            "Mon 31 Aug, 10:00 AM",  # Sunday skipped entirely
+        ]
 
-    # sweep a full week of start times: nothing may land outside opening hours
-    start = datetime(2026, 8, 24, tzinfo=timezone.utc)
-    for hours in range(0, 24 * 7, 3):
-        for slot in agent.available_slots(start + timedelta(hours=hours), count=5):
-            local = slot.astimezone(agent.CLINIC_TZ)
-            assert local.weekday() != 6, local
-            assert agent.OPEN_HOUR <= local.hour < agent.CLOSE_HOUR, local
-            assert (local.minute, local.second) == (0, 0), local
+        # sweep a full week of start times: nothing may land outside opening hours
+        start = datetime(2026, 8, 24, tzinfo=timezone.utc)
+        for hours in range(0, 24 * 7, 3):
+            for slot in agent.available_slots(s, now=start + timedelta(hours=hours), count=5):
+                local = slot.astimezone(agent.CLINIC_TZ)
+                assert local.weekday() != 6, local
+                assert agent.OPEN_HOUR <= local.hour < agent.CLOSE_HOUR, local
+                assert (local.minute, local.second) == (0, 0), local
 
 
 def add_doctors(session, *names):
@@ -400,7 +417,7 @@ def test_one_active_doctor_is_never_asked_about():
         fake_llm({"intent": "reschedule_request", "medical": False})
         confirm = agent.run(s, lead, "2")
 
-        appt = next(o for o in s.new if isinstance(o, Appointment))
+        (appt,) = booked(s, lead)
         assert appt.doctor_id == only.id and appt.doctor_name == "Dr. Menon"
         assert "Booked" in confirm
         s.rollback()
@@ -423,18 +440,24 @@ def test_multiple_doctors_are_offered_then_remembered():
         fake_llm({"intent": "reschedule_request", "medical": False})
         slots_msg = agent.run(s, lead, "2")
         assert "Dr. Rao" in slots_msg and "Reply with 1, 2 or 3" in slots_msg
-        assert not any(isinstance(o, Appointment) for o in s.new), "picked a doctor, not a slot"
+        assert booked(s, lead) == [], "picked a doctor, not a slot"
 
         # now the same bare number means a slot, and the doctor choice still stands
         said(s, lead, slots_msg)
+        offered = agent.available_slots(s, doctor_id=rao.id)
         fake_llm({"intent": "reschedule_request", "medical": False})
         confirm = agent.run(s, lead, "1")
 
-        appt = next(o for o in s.new if isinstance(o, Appointment))
+        (appt,) = booked(s, lead)
         assert (appt.doctor_id, appt.doctor_name) == (rao.id, "Dr. Rao"), "must not revert to the first doctor"
         assert appt.doctor_id != menon.id
-        assert appt.slot_time == agent.available_slots(doctor_id=rao.id)[0]
+        # _instant, not ==: the savepoint commit expires the object and SQLite hands back
+        # a naive value. Same instant either way; test_schema pins the column as timestamptz.
+        assert agent._instant(appt.slot_time) == agent._instant(offered[0])
         assert "Dr. Rao" in confirm
+        # ...and that hour is gone from Dr. Rao's list, but not from Dr. Menon's
+        assert offered[0] not in agent.available_slots(s, doctor_id=rao.id)
+        assert offered[0] in agent.available_slots(s, doctor_id=menon.id)
         s.rollback()
 
 
@@ -461,11 +484,111 @@ def test_available_slots_scopes_to_the_given_doctor():
         now = datetime(2026, 8, 28, 11, 30, tzinfo=timezone.utc)
         # ponytail-documented: identical hours per doctor until per-doctor calendars land,
         # so this pins the contract (accepts and honours doctor_id) rather than a difference
-        assert agent.available_slots(now, doctor_id=menon.id) == agent.available_slots(
-            now, doctor_id=rao.id
+        assert agent.available_slots(s, doctor_id=menon.id, now=now) == agent.available_slots(
+            s, doctor_id=rao.id, now=now
         )
-        assert agent.available_slots(now, doctor_id=rao.id) == agent.available_slots(now)
+        assert agent.available_slots(s, doctor_id=rao.id, now=now) == agent.available_slots(s, now=now)
         s.rollback()
+
+
+def test_taken_slots_are_not_offered_again():
+    """A booked hour disappears from that doctor's list, and only that doctor's."""
+    with Session(engine) as s:
+        menon, rao = add_doctors(s, "Dr. Menon", "Dr. Rao")
+        now = datetime(2026, 8, 28, 11, 30, tzinfo=timezone.utc)
+        first, second, third = agent.available_slots(s, doctor_id=menon.id, now=now)
+
+        other = new_lead(s, "9040")
+        s.add(
+            Appointment(
+                lead_id=other.id, doctor_id=menon.id, doctor_name="Dr. Menon", slot_time=second
+            )
+        )
+        s.flush()
+
+        got = agent.available_slots(s, doctor_id=menon.id, now=now)
+        assert second not in got, got
+        assert got[:2] == [first, third], "the list closes up, it does not leave a hole"
+        assert second in agent.available_slots(s, doctor_id=rao.id, now=now), "other doctors unaffected"
+
+        # a cancelled appointment frees the hour again
+        appt = s.scalar(select(Appointment).where(Appointment.slot_time == second))
+        appt.status = AppointmentStatus.cancelled
+        s.flush()
+        assert second in agent.available_slots(s, doctor_id=menon.id, now=now)
+        s.rollback()
+
+
+def test_concurrent_bookings_cannot_double_book():
+    """Two patients offered the same hour; only one appointment may exist afterwards.
+
+    Both sessions read availability before either writes, which is exactly the race the
+    application-level filter cannot see — the partial unique index is what stops it.
+    """
+    engine2 = own_engine()  # this test commits; keep it out of the shared database
+    with Session(engine2) as s:
+        doctor = add_doctors(s, "Dr. Solo")[0]
+        alice, bob = new_lead(s, "9041"), new_lead(s, "9042")
+        for lead in (alice, bob):
+            lead.stage = LeadStage.qualified
+            said(s, lead, "Here are the next available slots with Dr. Solo:")
+        s.commit()
+        doctor_id, alice_id, bob_id = doctor.id, alice.id, bob.id
+
+    # both see the same free slot before either commits
+    with Session(engine2) as a, Session(engine2) as b:
+        offered_a = agent.available_slots(a, doctor_id=doctor_id)
+        offered_b = agent.available_slots(b, doctor_id=doctor_id)
+        assert offered_a[0] == offered_b[0], "the premise: both were offered the same hour"
+
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        won = agent.run(a, a.get(Lead, alice_id), "1")
+        a.commit()  # Alice gets there first
+
+        # Bob confirms against the list he was already holding. Without this his booking
+        # would just re-read availability and quietly get the next free hour — the race
+        # only exists in the window between being offered a slot and confirming it.
+        real, calls = agent.available_slots, []
+        agent.available_slots = lambda *ar, **kw: (
+            offered_b if not calls.append(1) or len(calls) == 1 else real(*ar, **kw)
+        )
+        try:
+            fake_llm({"intent": "reschedule_request", "medical": False})
+            lost = agent.run(b, b.get(Lead, bob_id), "1")
+        finally:
+            agent.available_slots = real  # the re-offer must use live availability
+        b.commit()
+
+    assert "Booked" in won, won
+    assert prompts.SLOT_TAKEN.format(slot=agent._fmt_slot(offered_b[0])) in lost, lost
+    assert "Booked" not in lost
+    assert "Reply with 1, 2 or 3" in lost, "must re-offer, not dead-end"
+
+    with Session(engine2) as s:
+        appts = s.scalars(
+            select(Appointment).where(Appointment.doctor_id == doctor_id)
+        ).all()
+        assert len(appts) == 1, f"double booked: {[(a.lead_id, a.slot_time) for a in appts]}"
+        assert appts[0].lead_id == alice_id
+        assert s.get(Lead, bob_id).stage is not LeadStage.booked, "loser must not be marked booked"
+        # the losing session stayed usable: Bob's re-offer excludes the hour he lost
+        assert offered_b[0] not in agent.available_slots(s, doctor_id=doctor_id)
+
+        # and the guarantee is the database's, not the agent's: a direct duplicate insert
+        # is rejected even with no application logic in the way
+        try:
+            s.add(
+                Appointment(
+                    lead_id=bob_id,
+                    doctor_id=doctor_id,
+                    doctor_name="Dr. Solo",
+                    slot_time=appts[0].slot_time,
+                )
+            )
+            s.flush()
+            raise AssertionError("appointments_doctor_slot_unique did not fire")
+        except IntegrityError:
+            s.rollback()
 
 
 def test_garbled_model_output_hands_off_to_staff():
