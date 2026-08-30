@@ -35,6 +35,7 @@ class LeadStage(enum.Enum):
     booked = "booked"
     visited = "visited"
     lost = "lost"
+    closed = "closed"  # patient said goodbye; resumable, unlike lost
 
 
 class MessageDirection(enum.Enum):

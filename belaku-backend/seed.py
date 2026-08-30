@@ -10,6 +10,7 @@ from app.models import (
     AppointmentStatus,
     ChangedBy,
     Conversation,
+    Doctor,
     Lead,
     LeadSource,
     LeadStage,
@@ -48,8 +49,38 @@ LEADS = [
 ]
 
 
+DOCTORS = [
+    dict(name="Dr. Menon", specialty="General Dentistry"),
+    dict(name="Dr. Kulkarni", specialty="Orthodontics"),
+]
+
+
+def seed_doctors(s):
+    """Returns the active doctors, creating any that are missing."""
+    for spec in DOCTORS:
+        if s.scalar(select(Doctor).where(Doctor.name == spec["name"])):
+            print(f"skip {spec['name']} (exists)")
+            continue
+        s.add(Doctor(**spec))
+        print(f"seeded {spec['name']}")
+    s.flush()
+
+    doctors = list(s.scalars(select(Doctor).where(Doctor.active.is_(True)).order_by(Doctor.id)))
+
+    # Rows booked before the doctors table only carry doctor_name. Link the ones whose
+    # name matches; the rest keep doctor_id NULL, which is what the column allows for.
+    by_name = {d.name: d.id for d in doctors}
+    for appt in s.scalars(select(Appointment).where(Appointment.doctor_id.is_(None))):
+        if appt.doctor_name in by_name:
+            appt.doctor_id = by_name[appt.doctor_name]
+            print(f"linked appointment {appt.id} -> {appt.doctor_name}")
+
+    return doctors
+
+
 def main():
     with SessionLocal() as s:
+        doctors = seed_doctors(s)
         for spec in LEADS:
             first_message = spec.pop("first_message")
             if s.scalar(select(Lead).where(Lead.phone_number == spec["phone_number"])):
@@ -80,7 +111,8 @@ def main():
                 s.add(
                     Appointment(
                         lead_id=lead.id,
-                        doctor_name="Dr. Menon",
+                        doctor_id=doctors[0].id,
+                        doctor_name=doctors[0].name,
                         slot_time=now + timedelta(days=2),
                         status=AppointmentStatus.confirmed,
                     )
