@@ -2,20 +2,105 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { supabase } from './supabase.js';
 
-const STAGES = ['new', 'contacted', 'qualified', 'follow_up', 'booked', 'visited', 'lost'];
-const PAGES = ['Leads', 'Staff Alerts', 'Appointments'];
+const STAGES = ['new', 'contacted', 'qualified', 'follow_up', 'booked', 'visited', 'lost', 'closed'];
+const PAGES = ['Leads', 'Staff Alerts', 'Appointments', 'Doctors'];
 
 const when = (ts) => (ts ? new Date(ts).toLocaleString() : '—');
+
+/**
+ * A token that expired or was revoked server-side surfaces as a PostgREST 401, not as
+ * a client auth event — so sign out explicitly and let the login screen take over,
+ * rather than showing the operator a wall of permission errors.
+ */
+function signOutIfUnauthorized(error) {
+  if (error && (error.status === 401 || error.code === 'PGRST301')) supabase.auth.signOut();
+  return error;
+}
 
 /** One query, three states. Saves repeating loading/empty handling in every page. */
 function useRows(query, deps = []) {
   const [state, setState] = useState({ rows: null, error: null });
   const run = useCallback(() => {
-    query().then(({ data, error }) => setState({ rows: data ?? [], error }));
+    query().then(({ data, error }) =>
+      setState({ rows: data ?? [], error: signOutIfUnauthorized(error) }),
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
   useEffect(run, [run]);
   return [state.rows, state.error, run];
+}
+
+function Login() {
+  const [form, setForm] = useState({ email: '', password: '' });
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    // onAuthStateChange in useSession picks the session up; nothing to do on success
+    const { error: err } = await supabase.auth.signInWithPassword(form);
+    setBusy(false);
+    if (err) setError(err.message);
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-gray-100 text-gray-900">
+      <form onSubmit={submit} className="w-80 rounded border border-gray-300 bg-white p-6">
+        <h1 className="mb-1 text-lg font-semibold">Belaku</h1>
+        <p className="mb-4 text-sm text-gray-500">Staff sign-in</p>
+
+        <label className="mb-3 block text-sm">
+          Email
+          <input
+            type="email"
+            autoComplete="username"
+            className="mt-1 w-full rounded border border-gray-300 px-2 py-1"
+            value={form.email}
+            onChange={(e) => setForm({ ...form, email: e.target.value })}
+            required
+            autoFocus
+          />
+        </label>
+        <label className="mb-4 block text-sm">
+          Password
+          <input
+            type="password"
+            autoComplete="current-password"
+            className="mt-1 w-full rounded border border-gray-300 px-2 py-1"
+            value={form.password}
+            onChange={(e) => setForm({ ...form, password: e.target.value })}
+            required
+          />
+        </label>
+
+        {error && <p className="mb-3 text-sm text-red-700">{error}</p>}
+
+        <button
+          className="w-full cursor-pointer rounded bg-gray-800 px-3 py-2 text-sm text-white hover:bg-gray-700 disabled:opacity-50"
+          disabled={busy}
+        >
+          {busy ? 'Signing in…' : 'Sign in'}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+/** undefined while the stored session is being read, then a session or null. */
+function useSession() {
+  const [session, setSession] = useState(undefined);
+
+  useEffect(() => {
+    // supabase-js persists to localStorage and refreshes tokens by default, so a page
+    // refresh restores this without a round trip. See the client in supabase.js.
+    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data } = supabase.auth.onAuthStateChange((_event, next) => setSession(next));
+    return () => data.subscription.unsubscribe();
+  }, []);
+
+  return session;
 }
 
 /** Loading / error / empty. Children render only when there is something to show. */
@@ -174,7 +259,7 @@ function StaffAlerts() {
     const { error: err } = await supabase.from('staff_alerts').update({ resolved: true }).eq('id', id);
     // Refetch rather than splicing local state: if an RLS policy blocked the update,
     // the row must stay visible instead of silently vanishing from the list.
-    if (err) alert(`Could not resolve: ${err.message}`);
+    if (err) alert(`Could not resolve: ${signOutIfUnauthorized(err).message}`);
     reload();
   }
 
@@ -245,12 +330,126 @@ function Appointments() {
   );
 }
 
+function Doctors() {
+  const [rows, error, reload] = useRows(
+    () => supabase.from('doctors').select('id,name,specialty,active').order('id'),
+    [],
+  );
+  const [form, setForm] = useState({ name: '', specialty: '' });
+  const [saving, setSaving] = useState(false);
+
+  // Refetch after every write, same as Staff Alerts: an RLS policy that blocks the
+  // change must leave the row showing its real state, not an optimistic guess.
+  async function toggle(doc) {
+    const { error: err } = await supabase
+      .from('doctors')
+      .update({ active: !doc.active })
+      .eq('id', doc.id);
+    if (err) alert(`Could not update ${doc.name}: ${signOutIfUnauthorized(err).message}`);
+    reload();
+  }
+
+  async function add(e) {
+    e.preventDefault();
+    const name = form.name.trim();
+    if (!name) return;
+    setSaving(true);
+    const { error: err } = await supabase
+      .from('doctors')
+      .insert({ name, specialty: form.specialty.trim() || null });
+    setSaving(false);
+    if (err) return alert(`Could not add ${name}: ${signOutIfUnauthorized(err).message}`);
+    setForm({ name: '', specialty: '' });
+    reload();
+  }
+
+  return (
+    <>
+      <form onSubmit={add} className="mb-4 flex flex-wrap items-end gap-2">
+        <label className="flex flex-col text-sm">
+          Name
+          <input
+            className="w-56 rounded border border-gray-300 bg-white px-2 py-1"
+            value={form.name}
+            onChange={(e) => setForm({ ...form, name: e.target.value })}
+            placeholder="Dr. Menon"
+            required
+          />
+        </label>
+        <label className="flex flex-col text-sm">
+          Specialty
+          <input
+            className="w-56 rounded border border-gray-300 bg-white px-2 py-1"
+            value={form.specialty}
+            onChange={(e) => setForm({ ...form, specialty: e.target.value })}
+            placeholder="Orthodontics (optional)"
+          />
+        </label>
+        <button
+          className="cursor-pointer rounded bg-gray-800 px-3 py-1.5 text-sm text-white hover:bg-gray-700 disabled:opacity-50"
+          disabled={saving}
+        >
+          {saving ? 'Adding…' : 'Add doctor'}
+        </button>
+      </form>
+
+      <Panel rows={rows} error={error} empty="No doctors yet — add one above.">
+        <table className="w-full border-collapse bg-white text-sm">
+          <thead className="border-b border-gray-300 bg-gray-50">
+            <tr>
+              <TH>Name</TH>
+              <TH>Specialty</TH>
+              <TH>Status</TH>
+              <TH>{''}</TH>
+            </tr>
+          </thead>
+          <tbody>
+            {(rows ?? []).map((d) => (
+              <tr key={d.id} className="border-b border-gray-200">
+                <td className="px-3 py-2">{d.name}</td>
+                <td className="px-3 py-2">{d.specialty || '—'}</td>
+                <td className="px-3 py-2">
+                  <span className={d.active ? 'text-green-700' : 'text-gray-500'}>
+                    {d.active ? 'active' : 'inactive'}
+                  </span>
+                </td>
+                <td className="px-3 py-2 text-right">
+                  <button
+                    className="cursor-pointer rounded border border-gray-300 px-2 py-1 text-xs hover:bg-gray-50"
+                    onClick={() => toggle(d)}
+                  >
+                    {d.active ? 'Deactivate' : 'Reactivate'}
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Panel>
+
+      {/* Inactive doctors keep their past appointments; the agent just stops offering them. */}
+      <p className="mt-3 text-xs text-gray-500">
+        Patients are asked to choose only when more than one doctor is active.
+      </p>
+    </>
+  );
+}
+
 export default function App() {
+  const session = useSession();
   const [page, setPage] = useState(PAGES[0]);
+
+  if (session === undefined) {
+    return <p className="p-6 text-gray-500">Loading…</p>;
+  }
+  // Nothing below this line renders without a session, and RLS refuses the data anyway.
+  if (session === null) {
+    return <Login />;
+  }
 
   return (
     <div className="flex min-h-screen bg-gray-100 text-gray-900">
-      <nav className="w-48 shrink-0 border-r border-gray-300 bg-white p-3">
+      <nav className="flex w-48 shrink-0 flex-col border-r border-gray-300 bg-white p-3">
         <h1 className="mb-4 px-2 text-lg font-semibold">Belaku</h1>
         {PAGES.map((p) => (
           <button
@@ -263,6 +462,18 @@ export default function App() {
             {p}
           </button>
         ))}
+
+        <div className="mt-auto border-t border-gray-200 pt-3">
+          <p className="mb-1 truncate px-2 text-xs text-gray-500" title={session.user.email}>
+            {session.user.email}
+          </p>
+          <button
+            className="w-full cursor-pointer rounded px-2 py-1.5 text-left text-sm hover:bg-gray-100"
+            onClick={() => supabase.auth.signOut()}
+          >
+            Log out
+          </button>
+        </div>
       </nav>
 
       <main className="flex-1 p-6">
@@ -270,6 +481,7 @@ export default function App() {
         {page === 'Leads' && <Leads key="leads" />}
         {page === 'Staff Alerts' && <StaffAlerts key="alerts" />}
         {page === 'Appointments' && <Appointments key="appts" />}
+        {page === 'Doctors' && <Doctors key="doctors" />}
       </main>
     </div>
   );

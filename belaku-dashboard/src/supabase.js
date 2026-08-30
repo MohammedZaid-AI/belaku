@@ -1,13 +1,14 @@
 import { createClient } from '@supabase/supabase-js';
 
-// The anon key ships to the browser — it is public by definition. Everything this
-// dashboard is allowed to see or change is therefore decided by Postgres, not by
-// this file.
+// The anon key ships to the browser — it is public by definition. It is not a
+// credential: on its own it now reaches nothing, because every policy is granted to
+// `authenticated`, so the real boundary is the signed-in user's JWT. The login screen
+// in App.jsx only decides what gets *rendered*; Postgres decides what gets *returned*.
+// See the RLS block in README.md.
 //
-// BEFORE PRODUCTION: enable Row Level Security on leads, conversations,
-// staff_alerts and appointments, and write policies for the anon role — read on
-// all four, and UPDATE on staff_alerts.resolved only. Without RLS, anyone who
-// opens devtools gets full read/write on the whole patient database.
+// No options object on purpose: supabase-js defaults to persistSession: true and
+// autoRefreshToken: true, which is what keeps a refresh from logging the operator out.
+// Do not pass `auth: {...}` here without preserving both.
 const url = import.meta.env.VITE_SUPABASE_URL;
 const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
