@@ -36,6 +36,9 @@ def test_schema_matches():
         assert cols == orm[table], f"{table} columns differ: {cols ^ orm[table]}"
 
     sql_enums = dict(re.findall(r"CREATE TYPE (\w+) AS ENUM \((.*?)\);", SQL))
+    # labels bolted on by a later migration count too
+    for name, label in re.findall(r"ALTER TYPE (\w+) ADD VALUE(?: IF NOT EXISTS)? '(\w+)'", SQL):
+        sql_enums[name] += f", '{label}'"
     for col in (c for t in Base.metadata.tables.values() for c in t.columns):
         name = getattr(col.type, "name", None)
         if name in sql_enums:

@@ -60,6 +60,8 @@ class AgentState(TypedDict, total=False):
     alert_reason: str | None
     reply: str
     new_stage: LeadStage | None
+    audit_reason: str | None  # overrides intent as the stage_audit reason
+    resumed: bool  # first message after a 'closed' conversation
 
 
 # Placeholder hours until a real clinic's are known: Mon-Sat, 10:00-19:00 clinic-local.
@@ -151,6 +153,7 @@ CLASSIFY_SCHEMA = {
                     "new_inquiry",
                     "follow_up_reply",
                     "reschedule_request",
+                    "cancel_request",
                     "feedback_response",
                     "unclear",
                 ],
@@ -258,6 +261,21 @@ GREETING = re.compile(
 )
 
 
+# Sign-offs are matched here for the same reason greetings are: the phrasing is narrow
+# and deterministic, and ending a conversation should not hinge on model confidence.
+# Deliberately not an LLM intent — a false positive hangs up on a patient mid-request.
+# Filler is bounded rather than starred: nested quantifiers over an alternation are how
+# you get a regex that hangs on a long message that never matches.
+_FILLER = r"(?:(?:ok(?:ay)?|alright|cool|great|perfect|thanks?|thank\s+you|ty)[\s,.!]*){0,3}"
+CLOSING = re.compile(
+    _FILLER
+    + r"(?:bye+|goodbye|good\s*night|see\s+(?:you|ya)|that(?:'?s| is)\s+all|nothing\s+else|"
+    r"i'?m\s+done|we'?re\s+done|all\s+good)"
+    r"[\s!.,?]*" + _FILLER,
+    re.I,
+)
+
+
 def _open_alert(session: Session, lead_id: int) -> bool:
     return (
         session.scalar(
@@ -277,7 +295,12 @@ def classify_intent(state: AgentState) -> AgentState:
     if _open_alert(state["session"], state["lead_id"]):
         return {"intent": "unclear", "escalated": True}
 
-    if GREETING.fullmatch(state["message_text"].strip()):
+    text_in = state["message_text"].strip()
+    # Checked after the latch on purpose: a lead waiting on staff cannot sign off.
+    if CLOSING.fullmatch(text_in):
+        return {"intent": "closing", "medical": False}
+
+    if GREETING.fullmatch(text_in):
         return {"intent": "new_inquiry", "medical": False}
 
     out = _json_call(
@@ -286,7 +309,13 @@ def classify_intent(state: AgentState) -> AgentState:
         schema=CLASSIFY_SCHEMA,
     )
     intent = out.get("intent", "unclear")
-    if intent not in {"new_inquiry", "follow_up_reply", "reschedule_request", "feedback_response"}:
+    if intent not in {
+        "new_inquiry",
+        "follow_up_reply",
+        "reschedule_request",
+        "cancel_request",
+        "feedback_response",
+    }:
         intent = "unclear"
     return {"intent": intent, "medical": bool(out.get("medical"))}
 
@@ -296,7 +325,9 @@ def handle_new_inquiry(state: AgentState) -> AgentState:
     out = _json_call(
         prompts.INTAKE_SYSTEM.format(
             clinic_name=CLINIC_NAME,
-            known_name=lead.name or "unknown",
+            # resumed: the name we hold predates the goodbye, so ask again rather than
+            # greeting them with possibly-stale details
+            known_name="unknown" if state.get("resumed") else (lead.name or "unknown"),
             known_reason="see conversation",
             language=state.get("language") or "the patient's language",
         ),
@@ -345,6 +376,71 @@ def _pick(message_text: str, upper: int) -> int | None:
     return n - 1 if 1 <= n <= upper else None
 
 
+def _slots_reply(
+    session: Session, doctor_id: int | None, doctor: str, preamble: str = ""
+) -> str:
+    """The 'here is what's free' message. Shared by first booking and reschedule."""
+    fresh = available_slots(session, doctor_id=doctor_id)
+    if not fresh:
+        return prompts.NO_SLOTS.format(doctor=doctor)
+    listing = "\n".join(f"{i}. {_fmt_slot(s)}" for i, s in enumerate(fresh, 1))
+    body = prompts.SLOTS_MESSAGE.format(doctor=doctor, slots=listing)
+    return f"{preamble}\n\n{body}" if preamble else body
+
+
+def _active_appointment(session: Session, lead_id: int) -> Appointment | None:
+    """The lead's live booking, latest first.
+
+    ponytail: 'not cancelled' includes a completed visit, so a patient who already came
+    in could reschedule it. Harmless while nothing sets `completed`; narrow the filter
+    when a real check-in flow starts writing that status.
+    """
+    return session.scalar(
+        select(Appointment)
+        .where(
+            Appointment.lead_id == lead_id,
+            Appointment.status != AppointmentStatus.cancelled,
+        )
+        .order_by(Appointment.slot_time.desc())
+        .limit(1)
+    )
+
+
+def handle_reschedule(state: AgentState) -> AgentState:
+    """Free the old slot, then offer fresh ones with the same doctor."""
+    session, lead = state["session"], _lead(state)
+    appt = _active_appointment(session, lead.id)
+    if appt is None:
+        return {"reply": prompts.NO_APPOINTMENT}
+
+    was = _fmt_slot(appt.slot_time)
+    # Cancelling first is what frees the hour: appointments_doctor_slot_unique only
+    # counts non-cancelled rows, so the patient can pick their old slot back if they want.
+    appt.status = AppointmentStatus.cancelled
+    session.flush()
+
+    reply = _slots_reply(
+        session, appt.doctor_id, appt.doctor_name, prompts.RESCHEDULING.format(slot=was)
+    )
+    # back to qualified: update_stage writes the audit row with intent as the reason
+    return {"reply": reply, "new_stage": LeadStage.qualified}
+
+
+def handle_cancel(state: AgentState) -> AgentState:
+    session, lead = state["session"], _lead(state)
+    appt = _active_appointment(session, lead.id)
+    if appt is None:
+        return {"reply": prompts.NO_APPOINTMENT}
+
+    appt.status = AppointmentStatus.cancelled
+    session.flush()
+    return {
+        "reply": prompts.CANCELLED.format(doctor=appt.doctor_name, slot=_fmt_slot(appt.slot_time)),
+        # qualified, not lost: they have been through intake and may well rebook
+        "new_stage": LeadStage.qualified,
+    }
+
+
 def handle_booking(state: AgentState) -> AgentState:
     session, lead = state["session"], _lead(state)
     doctors = active_doctors(session)
@@ -381,12 +477,7 @@ def handle_booking(state: AgentState) -> AgentState:
     picked = None if prompts.DOCTOR_ASK in last else _pick(state["message_text"], len(slots))
 
     def offer(preamble: str = "") -> AgentState:
-        fresh = available_slots(session, doctor_id=doctor_id)
-        if not fresh:
-            return send(prompts.NO_SLOTS.format(doctor=doctor))
-        listing = "\n".join(f"{i}. {_fmt_slot(s)}" for i, s in enumerate(fresh, 1))
-        body = prompts.SLOTS_MESSAGE.format(doctor=doctor, slots=listing)
-        return send(f"{preamble}\n\n{body}" if preamble else body)
+        return send(_slots_reply(session, doctor_id, doctor, preamble))
 
     if picked is None:
         return offer()
@@ -410,6 +501,15 @@ def handle_booking(state: AgentState) -> AgentState:
     return {
         "reply": prompts.BOOKING_CONFIRMED.format(doctor=doctor, slot=_fmt_slot(slot)),
         "new_stage": LeadStage.booked,
+    }
+
+
+def handle_closing(state: AgentState) -> AgentState:
+    """Patient signed off. Everything is kept — this lead resumes, it is not lost."""
+    return {
+        "reply": prompts.SIGN_OFF,
+        "new_stage": LeadStage.closed,
+        "audit_reason": "conversation_closed",
     }
 
 
@@ -443,7 +543,7 @@ def update_stage(state: AgentState) -> AgentState:
                 from_stage=lead.stage,
                 to_stage=new_stage,
                 changed_by=ChangedBy.agent,
-                reason=state.get("intent"),
+                reason=state.get("audit_reason") or state.get("intent"),
             )
         )
         lead.stage = new_stage
@@ -462,7 +562,16 @@ def _route_intent(state: AgentState) -> str:
     if state.get("medical") or state["intent"] in ("unclear", "feedback_response"):
         # ponytail: feedback goes to staff too; give it its own node when feedback volume matters
         return "handle_unclear"
+    if state["intent"] == "closing":
+        return "handle_closing"
+    if state["intent"] == "cancel_request":
+        return "handle_cancel"
     if state["intent"] == "reschedule_request":
+        return "handle_reschedule"
+    # A qualified lead has finished intake, so their next message is about scheduling —
+    # picking a slot, picking a doctor, or asking what is free. Routing on stage rather
+    # than on the intent label keeps a bare "2" out of the intake model.
+    if _lead(state).stage is LeadStage.qualified:
         return "handle_booking"
     return "handle_new_inquiry"
 
@@ -475,13 +584,28 @@ def _route_intake(state: AgentState) -> str:
 
 def build_graph():
     g = StateGraph(AgentState)
-    for node in (classify_intent, handle_new_inquiry, handle_booking, handle_unclear, update_stage):
+    for node in (
+        classify_intent,
+        handle_new_inquiry,
+        handle_booking,
+        handle_reschedule,
+        handle_cancel,
+        handle_closing,
+        handle_unclear,
+        update_stage,
+    ):
         g.add_node(node.__name__, node)
     g.set_entry_point("classify_intent")
     g.add_conditional_edges("classify_intent", _route_intent)
     g.add_conditional_edges("handle_new_inquiry", _route_intake)
-    g.add_edge("handle_booking", "update_stage")
-    g.add_edge("handle_unclear", "update_stage")
+    for node in (
+        "handle_booking",
+        "handle_reschedule",
+        "handle_cancel",
+        "handle_closing",
+        "handle_unclear",
+    ):
+        g.add_edge(node, "update_stage")
     g.add_edge("update_stage", END)
     return g.compile()
 
@@ -489,12 +613,32 @@ def build_graph():
 graph = build_graph()
 
 
+def _closed_at(session: Session, lead_id: int) -> datetime | None:
+    """When this lead last said goodbye, if they did."""
+    return session.scalar(
+        select(StageAudit.created_at)
+        .where(StageAudit.lead_id == lead_id, StageAudit.to_stage == LeadStage.closed)
+        .order_by(StageAudit.created_at.desc(), StageAudit.id.desc())
+        .limit(1)
+    )
+
+
 def run(session: Session, lead: Lead, message_text: str) -> str:
     """Run the graph for one inbound message. Caller commits."""
+    q = select(Conversation).where(Conversation.lead_id == lead.id)
+
+    # A closed conversation starts over: the same lead row, the same appointments and
+    # transcript in the CRM, but the agent is not handed last month's half-finished
+    # intake as if it were still live. Cutting history at the goodbye is what makes the
+    # resume behave like a fresh conversation on every turn, not just the first one.
+    closed_at = _closed_at(session, lead.id)
+    if closed_at is not None:
+        q = q.where(Conversation.created_at > closed_at)
+
     history = "\n".join(
         f"{c.direction.value}: {c.message_text}"
         for c in session.scalars(
-            select(Conversation).where(Conversation.lead_id == lead.id).order_by(Conversation.created_at.desc()).limit(10)
+            q.order_by(Conversation.created_at.desc(), Conversation.id.desc()).limit(10)
         ).all()[::-1]
     )
     out = graph.invoke(
@@ -504,6 +648,8 @@ def run(session: Session, lead: Lead, message_text: str) -> str:
             "message_text": message_text,
             "history": history,
             "language": lead.language_pref,
+            # stale by definition: re-ask rather than greet them by a name from before
+            "resumed": lead.stage is LeadStage.closed,
         }
     )
     return out.get("reply") or prompts.STAFF_CALLBACK

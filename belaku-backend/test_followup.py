@@ -130,6 +130,23 @@ def test_three_day_idle_moves_to_lost_with_audit():
         }
 
 
+def test_closed_leads_are_never_nudged():
+    """Closing is an intentional end state — chasing it is a nuisance, not a follow-up.
+    Distinct from `lost`, which is where this sweep sends leads that go silent."""
+    with fresh() as s:
+        closed = make_lead(s, "9105", timedelta(days=9), stage=LeadStage.closed)
+        assert followup.run_once(s, NOW) == {"first": 0, "second": 0, "lost": 0, "skipped": 0}
+
+        assert sent == []
+        assert closed.stage is LeadStage.closed, "not demoted to lost either"
+        assert s.scalar(select(StageAudit).where(StageAudit.lead_id == closed.id)) is None
+
+        # sanity: the same staleness on a contacted lead does get acted on
+        stale = make_lead(s, "9106", timedelta(days=9))
+        assert followup.run_once(s, NOW)["lost"] == 1
+        assert stale.stage is LeadStage.lost and closed.stage is LeadStage.closed
+
+
 def test_escalated_lead_is_never_touched():
     with fresh() as s:
         lead = make_lead(s, "9104", timedelta(days=9), alert=True)

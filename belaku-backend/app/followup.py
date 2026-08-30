@@ -29,6 +29,9 @@ INTERVAL = timedelta(minutes=15)
 FIRST_NUDGE_AFTER = timedelta(hours=2)
 SECOND_NUDGE_AFTER = timedelta(hours=24)
 LOST_AFTER = timedelta(days=3)
+# Only these are nudged. `closed` is absent on purpose: the patient ended the
+# conversation deliberately, so chasing them is not a follow-up, it is a nuisance.
+# `lost` is absent too — that is where this sweep sends leads, not one it revisits.
 NUDGE_STAGES = (LeadStage.contacted, LeadStage.qualified)
 # -------------------------------------------------------------------------
 

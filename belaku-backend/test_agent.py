@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.orm import Session
@@ -28,6 +28,7 @@ from app.models import (
     Lead,
     LeadSource,
     LeadStage,
+    ChangedBy,
     MessageDirection,
     StaffAlert,
     StageAudit,
@@ -188,7 +189,7 @@ def test_medical_escalation_holds_until_staff_resolve():
 
         # a slot pick, which would book if it ever reached handle_booking. Held by the
         # latch, and acknowledged rather than repeating the first line verbatim.
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         assert agent.run(s, lead, "1") == prompts.STAFF_CALLBACK_REPEAT
         s.commit()
 
@@ -218,7 +219,7 @@ def test_escalated_follow_ups_are_acknowledged_not_repeated():
 
         # every later message is acknowledged, and still never answered
         for follow_up in ("Are there doctors available?", "Hey, I wanted an appointment", "1"):
-            fake_llm({"intent": "reschedule_request", "medical": False})
+            fake_llm({"intent": "follow_up_reply", "medical": False})
             assert agent.run(s, lead, follow_up) == prompts.STAFF_CALLBACK_REPEAT, follow_up
         s.commit()
 
@@ -291,7 +292,7 @@ def test_slot_pick_books_appointment():
     with Session(engine) as s:
         lead = new_lead(s, "9004")
         lead.stage = LeadStage.qualified
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         reply = agent.run(s, lead, "2")
 
         appt = s.scalar(select(Appointment).where(Appointment.lead_id == lead.id))
@@ -321,7 +322,7 @@ def test_slot_is_stored_as_a_utc_instant_not_clinic_wall_clock():
         real_slots = agent.available_slots
         agent.available_slots = lambda *a, **k: [eight_pm_ist]
         try:
-            fake_llm({"intent": "reschedule_request", "medical": False})
+            fake_llm({"intent": "follow_up_reply", "medical": False})
             reply = agent.run(s, lead, "1")
         finally:
             agent.available_slots = real_slots
@@ -356,7 +357,7 @@ def test_offered_slots_are_listed_in_clinic_time():
         real_slots = agent.available_slots
         agent.available_slots = lambda *a, **k: slots  # pin it: real `now` moves mid-test
         try:
-            fake_llm({"intent": "reschedule_request", "medical": False})
+            fake_llm({"intent": "follow_up_reply", "medical": False})
             reply = agent.run(s, lead, "what times do you have?")
         finally:
             agent.available_slots = real_slots
@@ -408,13 +409,13 @@ def test_one_active_doctor_is_never_asked_about():
         lead = new_lead(s, "9020")
         lead.stage = LeadStage.qualified
 
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         reply = agent.run(s, lead, "what times are free?")
         assert prompts.DOCTOR_ASK not in reply, reply
         assert "Dr. Menon" in reply and "Reply with 1, 2 or 3" in reply
 
         said(s, lead, reply)
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         confirm = agent.run(s, lead, "2")
 
         (appt,) = booked(s, lead)
@@ -429,7 +430,7 @@ def test_multiple_doctors_are_offered_then_remembered():
         lead = new_lead(s, "9021")
         lead.stage = LeadStage.qualified
 
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         ask = agent.run(s, lead, "id like to book")
         assert prompts.DOCTOR_ASK in ask, ask
         assert "1. Dr. Menon" in ask and "2. Dr. Rao" in ask
@@ -437,7 +438,7 @@ def test_multiple_doctors_are_offered_then_remembered():
 
         # "2" answers the doctor question, not a slot: slots come next, for Dr. Rao
         said(s, lead, ask)
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         slots_msg = agent.run(s, lead, "2")
         assert "Dr. Rao" in slots_msg and "Reply with 1, 2 or 3" in slots_msg
         assert booked(s, lead) == [], "picked a doctor, not a slot"
@@ -445,7 +446,7 @@ def test_multiple_doctors_are_offered_then_remembered():
         # now the same bare number means a slot, and the doctor choice still stands
         said(s, lead, slots_msg)
         offered = agent.available_slots(s, doctor_id=rao.id)
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         confirm = agent.run(s, lead, "1")
 
         (appt,) = booked(s, lead)
@@ -470,7 +471,7 @@ def test_inactive_doctors_are_not_offered():
         lead.stage = LeadStage.qualified
 
         assert [d.id for d in agent.active_doctors(s)] == [menon.id]
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         reply = agent.run(s, lead, "book me in")
 
         # one *active* doctor, so no question and no mention of the inactive one
@@ -541,7 +542,7 @@ def test_concurrent_bookings_cannot_double_book():
         offered_b = agent.available_slots(b, doctor_id=doctor_id)
         assert offered_a[0] == offered_b[0], "the premise: both were offered the same hour"
 
-        fake_llm({"intent": "reschedule_request", "medical": False})
+        fake_llm({"intent": "follow_up_reply", "medical": False})
         won = agent.run(a, a.get(Lead, alice_id), "1")
         a.commit()  # Alice gets there first
 
@@ -553,7 +554,7 @@ def test_concurrent_bookings_cannot_double_book():
             offered_b if not calls.append(1) or len(calls) == 1 else real(*ar, **kw)
         )
         try:
-            fake_llm({"intent": "reschedule_request", "medical": False})
+            fake_llm({"intent": "follow_up_reply", "medical": False})
             lost = agent.run(b, b.get(Lead, bob_id), "1")
         finally:
             agent.available_slots = real  # the re-offer must use live availability
@@ -589,6 +590,215 @@ def test_concurrent_bookings_cannot_double_book():
             raise AssertionError("appointments_doctor_slot_unique did not fire")
         except IntegrityError:
             s.rollback()
+
+
+def book(session, lead, doctor, slot):
+    """A lead who already has an appointment, without walking the whole flow."""
+    lead.stage = LeadStage.booked
+    appt = Appointment(
+        lead_id=lead.id, doctor_id=doctor.id, doctor_name=doctor.name, slot_time=slot
+    )
+    session.add(appt)
+    session.flush()
+    return appt
+
+
+def test_reschedule_frees_the_old_slot_and_re_offers_the_same_doctor():
+    with Session(engine) as s:
+        menon, rao = add_doctors(s, "Dr. Menon", "Dr. Rao")
+        lead = new_lead(s, "9050")
+        was = agent.available_slots(s, doctor_id=rao.id)[0]
+        appt = book(s, lead, rao, was)
+        assert was not in agent.available_slots(s, doctor_id=rao.id), "premise: the hour is taken"
+
+        fake_llm({"intent": "reschedule_request", "medical": False})
+        reply = agent.run(s, lead, "can I move it?")
+
+        assert appt.status is AppointmentStatus.cancelled
+        # the released hour is bookable again — that is what the partial index is for
+        assert was in agent.available_slots(s, doctor_id=rao.id)
+        assert "Dr. Rao" in reply and "Dr. Menon" not in reply, "same doctor, and no re-ask"
+        assert prompts.DOCTOR_ASK not in reply
+        assert agent._fmt_slot(was) in reply and "Reply with 1, 2 or 3" in reply
+
+        # back to qualified with an audit row naming the reschedule
+        assert lead.stage is LeadStage.qualified
+        audit = s.scalars(select(StageAudit).where(StageAudit.lead_id == lead.id)).all()[-1]
+        assert (audit.from_stage, audit.to_stage) == (LeadStage.booked, LeadStage.qualified)
+        assert audit.reason == "reschedule_request" and audit.changed_by is ChangedBy.agent
+
+        # ...and picking from the new list books normally
+        said(s, lead, reply)
+        fake_llm({"intent": "follow_up_reply", "medical": False})
+        confirm = agent.run(s, lead, "2")
+        live = [a for a in booked(s, lead) if a.status is not AppointmentStatus.cancelled]
+        assert len(live) == 1 and live[0].doctor_id == rao.id
+        assert "Booked" in confirm and lead.stage is LeadStage.booked
+        s.rollback()
+
+
+def test_cancel_marks_the_appointment_and_returns_the_lead_to_qualified():
+    with Session(engine) as s:
+        (menon,) = add_doctors(s, "Dr. Menon")
+        lead = new_lead(s, "9051")
+        slot = agent.available_slots(s, doctor_id=menon.id)[0]
+        appt = book(s, lead, menon, slot)
+
+        fake_llm({"intent": "cancel_request", "medical": False})
+        reply = agent.run(s, lead, "I can't make it, cancel please")
+
+        assert appt.status is AppointmentStatus.cancelled
+        assert "Dr. Menon" in reply and agent._fmt_slot(slot) in reply
+        assert "cancelled" in reply and "rebook" in reply
+        assert slot in agent.available_slots(s, doctor_id=menon.id), "slot freed"
+
+        # qualified, not lost — they have been through intake and may rebook
+        assert lead.stage is LeadStage.qualified
+        audit = s.scalars(select(StageAudit).where(StageAudit.lead_id == lead.id)).all()[-1]
+        assert (audit.from_stage, audit.to_stage) == (LeadStage.booked, LeadStage.qualified)
+        assert audit.reason == "cancel_request"
+        s.rollback()
+
+
+def test_reschedule_or_cancel_without_an_appointment_says_so():
+    """No appointment must not fall through to booking logic that assumes one."""
+    with Session(engine) as s:
+        add_doctors(s, "Dr. Menon")
+        for i, intent in enumerate(("reschedule_request", "cancel_request")):
+            lead = new_lead(s, f"906{i}")
+            lead.stage = LeadStage.contacted
+            fake_llm({"intent": intent, "medical": False})
+            reply = agent.run(s, lead, "cancel my appointment")
+
+            assert reply == prompts.NO_APPOINTMENT, (intent, reply)
+            assert booked(s, lead) == []
+            assert lead.stage is LeadStage.contacted, "no stage change on a no-op"
+
+        # a cancelled appointment does not count as active either
+        lead = new_lead(s, "9062")
+
+        doctor = agent.active_doctors(s)[0]
+        appt = book(s, lead, doctor, agent.available_slots(s, doctor_id=doctor.id)[0])
+        appt.status = AppointmentStatus.cancelled
+        s.flush()
+        fake_llm({"intent": "cancel_request", "medical": False})
+        assert agent.run(s, lead, "cancel it") == prompts.NO_APPOINTMENT
+        s.rollback()
+
+
+def test_escalated_lead_cannot_reschedule_or_cancel_past_the_latch():
+    with Session(engine) as s:
+        (menon,) = add_doctors(s, "Dr. Menon")
+        lead = new_lead(s, "9063")
+        slot = agent.available_slots(s, doctor_id=menon.id)[0]
+        appt = book(s, lead, menon, slot)
+
+        fake_llm({"intent": "new_inquiry", "medical": True})
+        assert agent.run(s, lead, "my jaw is swollen") == prompts.STAFF_CALLBACK
+
+        for intent in ("reschedule_request", "cancel_request"):
+            fake_llm({"intent": intent, "medical": False})
+            assert agent.run(s, lead, "cancel my appointment") == prompts.STAFF_CALLBACK_REPEAT
+
+        # the latch held: the appointment is untouched and the stage never moved
+        assert appt.status is not AppointmentStatus.cancelled
+        assert lead.stage is LeadStage.booked
+        s.rollback()
+
+
+def test_bye_closes_the_conversation_with_an_audit_row():
+    with Session(engine) as s:
+        lead = new_lead(s, "9070")
+        lead.stage = LeadStage.contacted
+        s.flush()
+
+        # no LLM call: closing is matched deterministically, like a greeting
+        agent._json_call = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no LLM for a sign-off"))
+        reply = agent.run(s, lead, "ok thanks, bye!")
+
+        assert reply == prompts.SIGN_OFF
+        assert lead.stage is LeadStage.closed
+        audit = s.scalars(select(StageAudit).where(StageAudit.lead_id == lead.id)).all()[-1]
+        assert (audit.from_stage, audit.to_stage) == (LeadStage.contacted, LeadStage.closed)
+        assert audit.changed_by is ChangedBy.agent
+        assert audit.reason == "conversation_closed", audit.reason
+        s.rollback()
+
+
+def test_closing_matches_sign_offs_only():
+    close = ["bye", "Bye!", "goodbye", "thanks bye", "ok thanks bye", "that's all",
+             "see you", "nothing else", "good night", "byee"]
+    keep = ["bye the way can I book", "goodbye is my name", "thanks, what time?",
+            "ok", "thank you", "hi", "cancel my appointment", "1"]
+    for m in close:
+        assert agent.CLOSING.fullmatch(m), m
+    for m in keep:
+        assert not agent.CLOSING.fullmatch(m), m
+
+
+def test_message_after_closing_resumes_the_same_lead():
+    """Same row, same history in the CRM — a resumed patient is not a new patient."""
+    with Session(engine) as s:
+        (menon,) = add_doctors(s, "Dr. Menon")
+        lead = new_lead(s, "9071")
+        lead.name = "Anita"
+        lead.stage = LeadStage.qualified
+        appt = book(s, lead, menon, agent.available_slots(s, doctor_id=menon.id)[0])
+        s.add(Conversation(lead_id=lead.id, direction=MessageDirection.inbound, message_text="old talk"))
+        s.flush()
+        lead_id, before = lead.id, s.scalar(select(func.count()).select_from(Lead))
+
+        agent._json_call = lambda *a, **k: {}  # unreachable: deterministic close
+        assert agent.run(s, lead, "bye") == prompts.SIGN_OFF
+        s.flush()
+        assert lead.stage is LeadStage.closed
+
+        # the resumed turn gets intake, and is told nothing about the old name
+        seen = {}
+
+        # "hey" is short-circuited by GREETING, so intake is the only LLM call
+        def capture(system, user, **k):
+            seen["system"], seen["user"] = system, user
+            return {"reply": "Hello! May I have your name?", "name": None, "complete": False}
+
+        agent._json_call = capture
+        reply = agent.run(s, lead, "hey")
+
+        assert "your name" in reply
+        assert "Anita" not in seen["system"], "stale name must not be handed to intake"
+        assert "old talk" not in seen["user"], "history is cut at the goodbye"
+        assert lead.stage is LeadStage.contacted, "known lead, not a brand-new one"
+
+        # critically: same lead row, nothing fragmented
+        assert lead.id == lead_id
+        assert s.scalar(select(func.count()).select_from(Lead)) == before
+        assert s.scalar(select(Lead).where(Lead.phone_number == "9071")).id == lead_id
+        assert [a.id for a in booked(s, lead)] == [appt.id], "appointment history intact"
+        assert s.scalar(
+            select(func.count()).select_from(Conversation).where(Conversation.lead_id == lead_id)
+        ) >= 1, "conversation history intact"
+        s.rollback()
+
+
+def test_escalated_lead_cannot_say_goodbye_past_the_latch():
+    """A human still needs to see the medical message; 'bye' must not close it out."""
+    with Session(engine) as s:
+        lead = new_lead(s, "9072")
+        lead.stage = LeadStage.contacted
+        fake_llm({"intent": "new_inquiry", "medical": True})
+        assert agent.run(s, lead, "my gums are bleeding") == prompts.STAFF_CALLBACK
+
+        agent._json_call = lambda *a, **k: (_ for _ in ()).throw(AssertionError("latch runs first"))
+        assert agent.run(s, lead, "ok thanks bye") == prompts.STAFF_CALLBACK_REPEAT
+
+        assert lead.stage is not LeadStage.closed
+        assert lead.stage is LeadStage.contacted
+        assert not s.scalars(
+            select(StageAudit).where(
+                StageAudit.lead_id == lead.id, StageAudit.to_stage == LeadStage.closed
+            )
+        ).all()
+        s.rollback()
 
 
 def test_garbled_model_output_hands_off_to_staff():

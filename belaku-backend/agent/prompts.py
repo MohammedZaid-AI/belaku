@@ -20,10 +20,18 @@ CLASSIFY_SYSTEM = (
 Classify the patient's latest WhatsApp message into exactly one intent:
 
 - new_inquiry       — first contact, or asking about a service/appointment
-- follow_up_reply   — answering a question the clinic asked (name, reason, date)
-- reschedule_request— wants to change, cancel or pick a different appointment slot
+- follow_up_reply   — answering a question the clinic asked: a name, a reason, a
+                      date, or picking one of the numbered options we offered
+- reschedule_request— wants to MOVE an appointment they already have
+- cancel_request    — wants to CANCEL an appointment they already have, or says
+                      they cannot make it
 - feedback_response — commenting on a visit already completed
 - unclear           — genuinely garbled, contradictory, or off-topic
+
+reschedule_request and cancel_request are only for an appointment that already
+exists. Someone asking to book for the first time, or replying with a number to
+a list of slots we offered, is new_inquiry or follow_up_reply — never one of
+those two.
 
 A short greeting with no request ("hi", "hey", "hello", "good morning") is
 new_inquiry. So is any brief opening message. Brevity is NOT ambiguity —
@@ -103,6 +111,22 @@ Sorry — {slot} was just taken."""
 NO_SLOTS = """\
 Sorry, {doctor} has no free slots at the moment. Our team will call you back to \
 arrange a time."""
+
+# Prepended to a fresh listing when an existing appointment is being moved.
+RESCHEDULING = """\
+No problem — I've released your {slot} appointment."""
+
+CANCELLED = """\
+Your appointment with {doctor} on {slot} has been cancelled. Let us know if you'd \
+like to rebook."""
+
+# Reschedule or cancel from someone who has nothing booked.
+NO_APPOINTMENT = """\
+I don't see an active appointment for you — would you like to book one?"""
+
+# Sign-off. Deliberately open-ended: "closed" is resumable, not a dead lead.
+SIGN_OFF = """\
+Take care! Message us anytime if you need anything."""
 
 STAFF_CALLBACK = """\
 Thanks for reaching out. Our team will call you back shortly."""
