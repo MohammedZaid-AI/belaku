@@ -124,6 +124,12 @@ like to rebook."""
 NO_APPOINTMENT = """\
 I don't see an active appointment for you — would you like to book one?"""
 
+# Voice notes. Both replies are in English on purpose for now: if we could not
+# understand the audio we cannot assume which language to answer in either.
+VOICE_UNCLEAR = """Sorry, I couldn't make out that voice message. Could you type it instead?"""
+
+VOICE_TOO_LONG = """That voice message is a bit long for me. Could you keep it under {seconds} seconds, or type your message instead?"""
+
 # Sign-off. Deliberately open-ended: "closed" is resumable, not a dead lead.
 SIGN_OFF = """\
 Take care! Message us anytime if you need anything."""
