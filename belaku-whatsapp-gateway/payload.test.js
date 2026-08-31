@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { inboundPayload } from './payload.js';
+import { VOICE_MAX_SECONDS, inboundPayload } from './payload.js';
 
 const msg = (key, text = 'hey') => ({ key, message: { conversation: text } });
 
@@ -56,6 +56,42 @@ test('a message with no recognized text field returns null, never undefined', ()
     assert.equal(out, null, Object.keys(message).join());
     assert.notEqual(out, undefined);
   }
+});
+
+test('a voice note is flagged so the backend transcribes it', () => {
+  const out = inboundPayload({
+    key: { remoteJid: '134363891146864@lid', senderPn: '919876543210@s.whatsapp.net' },
+    message: { audioMessage: { seconds: 7, mimetype: 'audio/ogg; codecs=opus', ptt: true } },
+  });
+
+  assert.equal(out.message_text, '', 'no text yet — the backend fills it from the transcript');
+  assert.deepEqual(out.voice, { seconds: 7, mimetype: 'audio/ogg; codecs=opus', ptt: true });
+  assert.equal(out.phone_number, '919876543210', 'voice notes route like any other message');
+  assert.equal(out.jid, '134363891146864@lid');
+  // index.js attaches audio_base64 after downloading; payload.js stays socket-free
+  assert.equal(out.audio_base64, undefined);
+});
+
+test('a long voice note is still forwarded, so the backend can answer it', () => {
+  const out = inboundPayload({
+    key: { remoteJid: '919876543210@s.whatsapp.net' },
+    message: { audioMessage: { seconds: VOICE_MAX_SECONDS + 60, mimetype: 'audio/ogg' } },
+  });
+
+  // dropping it here would look to the patient like we ignored them; index.js skips
+  // only the *download*, and the backend sends the "keep it shorter" reply
+  assert.ok(out, 'must not be filtered out');
+  assert.ok(out.voice.seconds > VOICE_MAX_SECONDS);
+});
+
+test('an audio message with a caption keeps the text too', () => {
+  const out = inboundPayload({
+    key: { remoteJid: '919876543210@s.whatsapp.net' },
+    message: { conversation: 'listen to this', audioMessage: { seconds: 3 } },
+  });
+
+  assert.equal(out.message_text, 'listen to this');
+  assert.equal(out.voice.seconds, 3);
 });
 
 test('malformed messages return null instead of throwing', () => {

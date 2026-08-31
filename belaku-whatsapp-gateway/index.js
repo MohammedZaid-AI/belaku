@@ -1,9 +1,13 @@
 import express from 'express';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  downloadMediaMessage,
+} from '@whiskeysockets/baileys';
 
-import { inboundPayload } from './payload.js';
+import { inboundPayload, VOICE_MAX_SECONDS } from './payload.js';
 
 const PORT = process.env.PORT || 3000;
 const BACKEND_WEBHOOK_URL = process.env.BACKEND_WEBHOOK_URL;
@@ -60,6 +64,24 @@ async function connectWhatsApp() {
         );
         continue;
       }
+
+      if (payload.voice) {
+        // audio_base64 stays null on refusal or failure; the backend replies to the
+        // patient either way, so a voice note is never silently dropped.
+        payload.audio_base64 = null;
+        if (payload.voice.seconds > VOICE_MAX_SECONDS) {
+          log.warn({ seconds: payload.voice.seconds }, 'voice note too long, not downloading');
+        } else {
+          try {
+            const buf = await downloadMediaMessage(m, 'buffer', {});
+            payload.audio_base64 = buf.toString('base64');
+            log.info({ seconds: payload.voice.seconds, bytes: buf.length }, 'voice note downloaded');
+          } catch (e) {
+            log.error({ err: e.message }, 'voice note download failed');
+          }
+        }
+      }
+
       try {
         const r = await fetch(BACKEND_WEBHOOK_URL, {
           method: 'POST',
