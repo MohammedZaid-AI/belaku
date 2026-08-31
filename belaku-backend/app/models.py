@@ -47,6 +47,7 @@ class MessageType(enum.Enum):
     text = "text"
     template = "template"
     system = "system"
+    voice_transcript = "voice_transcript"  # spoken by the patient, transcribed by app.stt
 
 
 class AppointmentStatus(enum.Enum):
