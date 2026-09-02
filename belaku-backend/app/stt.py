@@ -57,18 +57,23 @@ def transcribe(audio: bytes, mimetype: str = "audio/ogg") -> str | None:
     Never raises: a transcription problem must degrade to "please type it" rather than
     500 the webhook, which would make the gateway look like it dropped the message.
     """
+    # Sarvam matches the part's Content-Type against an allowlist exactly: "audio/ogg"
+    # is accepted, WhatsApp's "audio/ogg; codecs=opus" is not. The codec parameter is
+    # legal in the header and useless to them, so drop it rather than the whole type.
+    content_type = (mimetype or "").split(";")[0].strip() or "audio/ogg"
+
     try:
         r = httpx.post(
             SARVAM_URL,
             headers={"api-subscription-key": os.environ.get("SARVAM_API_KEY", "")},
-            files={"file": ("voice.ogg", audio, mimetype or "audio/ogg")},
+            files={"file": ("voice.ogg", audio, content_type)},
             data={"model": SARVAM_MODEL, "language_code": LANGUAGE},
             timeout=TIMEOUT,
         )
     except Exception:
         log.exception(
             "sarvam request never completed (%s bytes, %s, model=%s, lang=%s)",
-            len(audio), mimetype, SARVAM_MODEL, LANGUAGE,
+            len(audio), content_type, SARVAM_MODEL, LANGUAGE,
         )
         return None
 
@@ -78,7 +83,7 @@ def transcribe(audio: bytes, mimetype: str = "audio/ogg") -> str | None:
         # cannot tell those apart. raise_for_status() would have thrown it away.
         log.error(
             "sarvam %s (%s bytes, sent as %s, model=%s, lang=%s): %s",
-            r.status_code, len(audio), mimetype, SARVAM_MODEL, LANGUAGE, r.text[:2000],
+            r.status_code, len(audio), content_type, SARVAM_MODEL, LANGUAGE, r.text[:2000],
         )
         _dump(audio)
         return None

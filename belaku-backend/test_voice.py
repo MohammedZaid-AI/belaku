@@ -133,6 +133,75 @@ def test_gateway_could_not_download_the_audio():
     assert sent[0]["text"] == prompts.VOICE_UNCLEAR
 
 
+class _SarvamResp:
+    """Minimal stand-in for the httpx.Response bits transcribe() reads."""
+
+    def __init__(self, status=200, payload=None, text=""):
+        self.status_code, self._payload, self.text = status, payload or {}, text
+        self.headers = {"content-type": "application/json"}
+
+    @property
+    def is_error(self):
+        return self.status_code >= 400
+
+    def json(self):
+        return self._payload
+
+
+def test_content_type_parameters_are_stripped_before_sarvam():
+    """The reported 400: Sarvam allowlists "audio/ogg" by exact match, and WhatsApp
+    sends "audio/ogg; codecs=opus". Real transcribe(), httpx stubbed."""
+    import app.stt as real_stt
+
+    calls = []
+
+    def fake_post(url, headers, files, data, timeout):
+        calls.append(files["file"])
+        return _SarvamResp(payload={"transcript": KANNADA})
+
+    saved = real_stt.httpx.post
+    real_stt.httpx.post = fake_post
+    try:
+        for sent, expected in (
+            ("audio/ogg; codecs=opus", "audio/ogg"),  # what WhatsApp actually sends
+            ("audio/ogg;codecs=opus", "audio/ogg"),  # no space after the semicolon
+            ("audio/mpeg", "audio/mpeg"),  # already clean, left alone
+            ("", "audio/ogg"),  # missing, falls back
+        ):
+            calls.clear()
+            assert real_stt.transcribe(b"audio", sent) == KANNADA
+            _, _, content_type = calls[0]
+            assert content_type == expected, f"{sent!r} -> {content_type!r}"
+            assert ";" not in content_type
+    finally:
+        real_stt.httpx.post = saved
+
+
+def test_error_body_is_logged_not_swallowed():
+    """Without this the 400 above was undiagnosable: raise_for_status() dropped the body."""
+    import logging
+
+    import app.stt as real_stt
+
+    saved = real_stt.httpx.post
+    real_stt.httpx.post = lambda url, **kw: _SarvamResp(
+        status=400, text='{"error":{"message":"audio/ogg; codecs=opus is not allowed"}}'
+    )
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    real_stt.log.addHandler(handler)
+    try:
+        assert real_stt.transcribe(b"audio", "audio/ogg") is None, "a 400 must not raise"
+    finally:
+        real_stt.log.removeHandler(handler)
+        real_stt.httpx.post = saved
+
+    logged = " ".join(r.getMessage() for r in records)
+    assert "is not allowed" in logged, logged  # the body itself
+    assert "400" in logged and "saaras" in logged  # status and the model we sent
+
+
 def test_text_messages_are_untouched():
     """Voice support is additive: a plain text payload behaves exactly as before."""
     calls = stub_sarvam(KANNADA)
