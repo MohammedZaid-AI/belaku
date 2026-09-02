@@ -128,6 +128,17 @@ class Conversation(Base):
     __table_args__ = (Index("idx_conversations_lead_id", "lead_id", "created_at"),)
 
 
+# Mon..Sun, matching datetime.weekday(). The order is the contract: graph.py indexes
+# into it by weekday number and the dashboard renders it left to right.
+WORKDAY_COLUMNS = ("works_mon", "works_tue", "works_wed", "works_thu", "works_fri", "works_sat", "works_sun")
+
+
+def _workday(default: bool):
+    # nullable on purpose: NULL means "no preference recorded", and graph.py falls back
+    # to the global default rather than silently treating it as a day off
+    return mapped_column(Boolean, default=default, server_default=text(str(default).lower()))
+
+
 class Doctor(Base):
     __tablename__ = "doctors"
 
@@ -137,7 +148,24 @@ class Doctor(Base):
     active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")
     )
+    # Working hours, clinic-local. NULL falls back to the module defaults in graph.py.
+    open_hour: Mapped[int | None] = mapped_column(Integer, default=10, server_default=text("10"))
+    close_hour: Mapped[int | None] = mapped_column(Integer, default=19, server_default=text("19"))
+    works_mon: Mapped[bool | None] = _workday(True)
+    works_tue: Mapped[bool | None] = _workday(True)
+    works_wed: Mapped[bool | None] = _workday(True)
+    works_thu: Mapped[bool | None] = _workday(True)
+    works_fri: Mapped[bool | None] = _workday(True)
+    works_sat: Mapped[bool | None] = _workday(True)
+    works_sun: Mapped[bool | None] = _workday(False)
     created_at: Mapped[datetime] = _created_at()
+
+    def working_days(self) -> set[int] | None:
+        """Weekday numbers this doctor works, or None if nothing has been recorded."""
+        flags = [getattr(self, c) for c in WORKDAY_COLUMNS]
+        if all(f is None for f in flags):
+            return None
+        return {i for i, f in enumerate(flags) if f}
 
 
 class Appointment(Base):

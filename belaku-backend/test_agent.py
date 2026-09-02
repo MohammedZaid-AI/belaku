@@ -32,6 +32,7 @@ from app.models import (
     MessageDirection,
     StaffAlert,
     StageAudit,
+    WORKDAY_COLUMNS,
 )
 
 REAL_JSON_CALL = agent._json_call  # other tests monkeypatch it away
@@ -703,6 +704,95 @@ def test_escalated_lead_cannot_reschedule_or_cancel_past_the_latch():
         # the latch held: the appointment is untouched and the stage never moved
         assert appt.status is not AppointmentStatus.cancelled
         assert lead.stage is LeadStage.booked
+        s.rollback()
+
+
+def test_slots_follow_each_doctors_own_hours_and_days():
+    with Session(engine) as s:
+        early, late = add_doctors(s, "Dr. Early", "Dr. Late")
+        early.open_hour, early.close_hour = 8, 11  # 08:00, 09:00, 10:00
+        late.open_hour, late.close_hour = 16, 18  # 16:00, 17:00
+        s.flush()
+
+        # Thu 27 Aug 2026, 06:00 IST — before either doctor opens
+        now = datetime(2026, 8, 27, 0, 30, tzinfo=timezone.utc)
+        assert [agent._fmt_slot(x) for x in agent.available_slots(s, early.id, now)] == [
+            "Thu 27 Aug, 08:00 AM", "Thu 27 Aug, 09:00 AM", "Thu 27 Aug, 10:00 AM",
+        ]
+        assert [agent._fmt_slot(x) for x in agent.available_slots(s, late.id, now)] == [
+            "Thu 27 Aug, 04:00 PM", "Thu 27 Aug, 05:00 PM", "Fri 28 Aug, 04:00 PM",
+        ]
+        # the global constants no longer gate a configured doctor: Dr. Early is offered
+        # an hour the old CLOSE/OPEN window would never have produced
+        early_hours = {x.hour for x in agent.available_slots(s, early.id, now)}
+        late_hours = {x.hour for x in agent.available_slots(s, late.id, now)}
+        assert min(early_hours) < agent.OPEN_HOUR, early_hours
+        assert max(late_hours) < agent.CLOSE_HOUR and early_hours.isdisjoint(late_hours)
+        s.rollback()
+
+
+def test_slots_skip_a_doctors_days_off():
+    with Session(engine) as s:
+        (weekender,) = add_doctors(s, "Dr. Weekend")
+        # works Sunday and Monday only — the inverse of the global CLOSED_WEEKDAY rule
+        for col, on in zip(WORKDAY_COLUMNS, [True, False, False, False, False, False, True]):
+            setattr(weekender, col, on)
+        weekender.open_hour, weekender.close_hour = 10, 12
+        s.flush()
+
+        assert agent.doctor_hours(weekender) == (10, 12, {0, 6})
+        # Thu 27 Aug 2026 -> next working day is Sun 30 Aug
+        now = datetime(2026, 8, 27, 0, 30, tzinfo=timezone.utc)
+        assert [agent._fmt_slot(x) for x in agent.available_slots(s, weekender.id, now)] == [
+            "Sun 30 Aug, 10:00 AM", "Sun 30 Aug, 11:00 AM", "Mon 31 Aug, 10:00 AM",
+        ]
+
+        # a doctor who works no days at all is offered nothing, rather than looping
+        for col in WORKDAY_COLUMNS:
+            setattr(weekender, col, False)
+        s.flush()
+        assert agent.available_slots(s, weekender.id, now) == []
+        s.rollback()
+
+
+def test_doctor_without_custom_hours_falls_back_to_the_globals():
+    with Session(engine) as s:
+        (doc,) = add_doctors(s, "Dr. Default")
+        doc.open_hour = doc.close_hour = None
+        for col in WORKDAY_COLUMNS:
+            setattr(doc, col, None)  # a row predating the hours migration
+        s.flush()
+
+        assert agent.doctor_hours(doc) == (agent.OPEN_HOUR, agent.CLOSE_HOUR, agent.DEFAULT_WORKDAYS)
+        now = datetime(2026, 8, 27, 0, 30, tzinfo=timezone.utc)
+        assert agent.available_slots(s, doc.id, now) == agent.available_slots(s, None, now)
+        assert [agent._fmt_slot(x) for x in agent.available_slots(s, doc.id, now)] == [
+            "Thu 27 Aug, 10:00 AM", "Thu 27 Aug, 11:00 AM", "Thu 27 Aug, 12:00 PM",
+        ]
+
+        # each column falls back on its own, not all-or-nothing
+        doc.open_hour = 15
+        s.flush()
+        o, c, days = agent.doctor_hours(doc)
+        assert (o, c, days) == (15, agent.CLOSE_HOUR, agent.DEFAULT_WORKDAYS)
+        s.rollback()
+
+
+def test_booked_slots_still_respect_custom_hours():
+    """Per-doctor hours and the conflict filter have to work together, not fight."""
+    with Session(engine) as s:
+        (doc,) = add_doctors(s, "Dr. Narrow")
+        doc.open_hour, doc.close_hour = 10, 13
+        s.flush()
+        now = datetime(2026, 8, 27, 0, 30, tzinfo=timezone.utc)
+
+        lead = new_lead(s, "9080")
+        book(s, lead, doc, agent.available_slots(s, doc.id, now)[0])  # takes 10:00
+        s.flush()
+
+        assert [agent._fmt_slot(x) for x in agent.available_slots(s, doc.id, now)] == [
+            "Thu 27 Aug, 11:00 AM", "Thu 27 Aug, 12:00 PM", "Fri 28 Aug, 10:00 AM",
+        ]
         s.rollback()
 
 

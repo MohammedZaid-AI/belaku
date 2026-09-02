@@ -4,7 +4,9 @@ Internal admin UI for clinic staff. React + Vite + Tailwind, reading Supabase
 Postgres directly with `@supabase/supabase-js` — it does **not** go through
 `belaku-backend`.
 
-Sidebar nav, three pages, each with its own loading and empty state:
+Everything is behind a staff login — see [Sign-in](#sign-in).
+
+Sidebar nav, four pages, each with its own loading and empty state:
 
 - **Leads** — every lead with name, phone, stage, source and last activity.
   Filter by stage; click a row to open a side panel with that lead's full
@@ -15,11 +17,11 @@ Sidebar nav, three pages, each with its own loading and empty state:
   open alert is also what releases the agent's escalation latch, so the bot
   resumes handling that patient.
 - **Appointments** — pending and confirmed appointments, soonest first.
-Everything is behind a staff login — see [Sign-in](#sign-in).
-
-- **Doctors** — add a doctor (name + optional specialty) and toggle active/inactive.
-  The agent only offers active doctors, and only asks the patient to choose when
-  more than one is active.
+- **Doctors** — add a doctor (name + optional specialty), set their opening and
+  closing hour and which days they work, and toggle active/inactive. The agent only
+  offers active doctors, only asks the patient to choose when more than one is
+  active, and offers slots inside each doctor's own hours. A doctor whose hours are
+  blank falls back to the clinic default (10-19, Mon-Sat).
 
 ## Environment
 
@@ -95,9 +97,12 @@ create policy dash_read on doctors       for select to authenticated using (true
 create policy dash_resolve on staff_alerts for update to authenticated
   using (not resolved) with check (resolved);
 
--- Doctors: the tab adds them and flips `active`. Postgres has no per-column UPDATE in
--- RLS, so this also lets a signed-in user rename a doctor. Acceptable while everyone
--- with a login is clinic staff.
+-- Doctors: the tab adds them, flips `active`, and edits working hours/days. Postgres
+-- has no per-column UPDATE in RLS, so one policy already covers every column on the
+-- table -- adding open_hour/close_hour/works_* needed no policy change. It does mean a
+-- signed-in user can also rename a doctor. Acceptable while everyone with a login is
+-- clinic staff; a CHECK constraint (see 007_doctor_hours.sql) stops nonsense hours
+-- regardless of who writes them.
 create policy dash_add_doctor    on doctors for insert to authenticated with check (true);
 create policy dash_toggle_doctor on doctors for update to authenticated using (true) with check (true);
 ```

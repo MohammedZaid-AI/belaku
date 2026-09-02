@@ -64,9 +64,11 @@ class AgentState(TypedDict, total=False):
     resumed: bool  # first message after a 'closed' conversation
 
 
-# Placeholder hours until a real clinic's are known: Mon-Sat, 10:00-19:00 clinic-local.
+# Fallback hours for a doctor with nothing recorded: Mon-Sat, 10:00-19:00 clinic-local.
+# Per-doctor values on the doctors table win; see doctor_hours().
 OPEN_HOUR, CLOSE_HOUR = 10, 19  # last appointment starts at CLOSE_HOUR - 1
 CLOSED_WEEKDAY = 6  # Sunday
+DEFAULT_WORKDAYS = frozenset(range(7)) - {CLOSED_WEEKDAY}
 
 
 def active_doctors(session: Session) -> list[Doctor]:
@@ -85,17 +87,38 @@ def _instant(ts: datetime) -> datetime:
     return (ts if ts.tzinfo else ts.replace(tzinfo=CLINIC_TZ)).astimezone(timezone.utc)
 
 
-def _open_hours(now: datetime | None, limit: int) -> list[datetime]:
-    """Business-hours candidates, clinic-local and aware. Says nothing about bookings."""
+def doctor_hours(doctor: Doctor | None) -> tuple[int, int, set[int]]:
+    """(open_hour, close_hour, weekdays worked) for a doctor, falling back per field.
+
+    Each column falls back on its own: a row that has hours but no day flags keeps its
+    hours and gets the default week, rather than an all-or-nothing default.
+    """
+    if doctor is None:
+        return OPEN_HOUR, CLOSE_HOUR, DEFAULT_WORKDAYS
+
+    days = doctor.working_days()
+    return (
+        OPEN_HOUR if doctor.open_hour is None else doctor.open_hour,
+        CLOSE_HOUR if doctor.close_hour is None else doctor.close_hour,
+        DEFAULT_WORKDAYS if days is None else days,
+    )
+
+
+def _open_hours(now: datetime | None, limit: int, doctor: Doctor | None = None) -> list[datetime]:
+    """Working-hours candidates, clinic-local and aware. Says nothing about bookings."""
+    open_hour, close_hour, workdays = doctor_hours(doctor)
+    if not workdays or open_hour >= close_hour:
+        return []  # a doctor configured with no working time has nothing to offer
+
     local = (now or datetime.now(timezone.utc)).astimezone(CLINIC_TZ)
     after = local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
 
     out: list[datetime] = []
     for day in range(14):  # bounded: two open weeks is far more than `limit` needs
         d = (after + timedelta(days=day)).date()
-        if d.weekday() == CLOSED_WEEKDAY:
+        if d.weekday() not in workdays:
             continue
-        for hour in range(OPEN_HOUR, CLOSE_HOUR):
+        for hour in range(open_hour, close_hour):
             slot = datetime.combine(d, time(hour), tzinfo=CLINIC_TZ)
             if slot >= after:
                 out.append(slot)
@@ -113,10 +136,14 @@ def available_slots(
     slot before either confirms. appointments_doctor_slot_unique is what actually stops
     the double booking — see handle_booking.
 
-    ponytail: still one shared set of opening hours for every doctor, and it looks at a
-    fixed window of candidates. Per-doctor hours belong in the real calendar integration.
+    Hours and working days come from the doctor's own row, falling back to the module
+    defaults for anything not recorded.
+
+    ponytail: still a fixed window of candidates and no per-day exceptions (holidays,
+    a one-off afternoon off). Those belong in the real calendar integration.
     """
-    candidates = _open_hours(now, count * 6)  # room to skip a run of booked hours
+    doctor = session.get(Doctor, doctor_id) if doctor_id is not None else None
+    candidates = _open_hours(now, count * 6, doctor)  # room to skip a run of booked hours
     if doctor_id is None:
         return candidates[:count]
 

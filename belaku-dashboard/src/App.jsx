@@ -330,12 +330,142 @@ function Appointments() {
   );
 }
 
+// Mon..Sun, matching the doctors table's works_* columns and Python's weekday().
+const DAYS = [
+  ['works_mon', 'Mon'], ['works_tue', 'Tue'], ['works_wed', 'Wed'], ['works_thu', 'Thu'],
+  ['works_fri', 'Fri'], ['works_sat', 'Sat'], ['works_sun', 'Sun'],
+];
+const DEFAULT_HOURS = {
+  open_hour: 10, close_hour: 19,
+  works_mon: true, works_tue: true, works_wed: true, works_thu: true,
+  works_fri: true, works_sat: true, works_sun: false,
+};
+
+const hourLabel = (h) => `${((h + 11) % 12) + 1}${h < 12 ? 'am' : 'pm'}`;
+
+/** Open/close hours plus a Mon-Sun toggle row. Used by the add form and each row. */
+function HoursFields({ value, onChange, compact = false }) {
+  const set = (patch) => onChange({ ...value, ...patch });
+  const num = (field) => (e) => {
+    const n = e.target.value === '' ? null : Number(e.target.value);
+    set({ [field]: n });
+  };
+  const box = compact ? 'w-14' : 'w-20';
+
+  return (
+    <div className="flex flex-wrap items-end gap-2">
+      <label className="flex flex-col text-xs text-gray-600">
+        Opens
+        <input
+          type="number" min="0" max="23"
+          className={`${box} rounded border border-gray-300 bg-white px-2 py-1 text-sm`}
+          value={value.open_hour ?? ''}
+          onChange={num('open_hour')}
+        />
+      </label>
+      <label className="flex flex-col text-xs text-gray-600">
+        Closes
+        <input
+          type="number" min="1" max="24"
+          className={`${box} rounded border border-gray-300 bg-white px-2 py-1 text-sm`}
+          value={value.close_hour ?? ''}
+          onChange={num('close_hour')}
+        />
+      </label>
+      <div className="flex gap-1" role="group" aria-label="Working days">
+        {DAYS.map(([col, label]) => (
+          <button
+            key={col}
+            type="button"
+            aria-pressed={!!value[col]}
+            title={label}
+            className={`w-9 cursor-pointer rounded border px-1 py-1 text-xs ${
+              value[col]
+                ? 'border-gray-800 bg-gray-800 text-white'
+                : 'border-gray-300 bg-white text-gray-400'
+            }`}
+            onClick={() => set({ [col]: !value[col] })}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The one place that decides whether a schedule is sane, so the DB CHECK never fires. */
+function hoursProblem(v) {
+  const { open_hour: o, close_hour: c } = v;
+  if (o == null || c == null) return 'Set both an opening and a closing hour.';
+  if (!Number.isInteger(o) || !Number.isInteger(c) || o < 0 || c > 24) return 'Hours must be 0-24.';
+  if (o >= c) return 'Closing hour must be after opening hour.';
+  if (!DAYS.some(([col]) => v[col])) return 'Pick at least one working day.';
+  return null;
+}
+
+/** One doctor's schedule, edited in place. Same fields as the add form, saved on
+ *  demand rather than per keystroke so a half-typed hour never reaches the DB. */
+function DoctorSchedule({ doctor, onSaved }) {
+  const current = () => ({
+    open_hour: doctor.open_hour,
+    close_hour: doctor.close_hour,
+    ...Object.fromEntries(DAYS.map(([col]) => [col, doctor[col]])),
+  });
+  const [draft, setDraft] = useState(current);
+  const [saving, setSaving] = useState(false);
+
+  // a doctor row that predates the hours migration has nulls; show what the agent
+  // will actually use rather than blanks
+  const effective = { ...DEFAULT_HOURS, ...Object.fromEntries(
+    Object.entries(draft).filter(([, v]) => v !== null && v !== undefined)) };
+  const dirty = DAYS.some(([c]) => draft[c] !== doctor[c])
+    || draft.open_hour !== doctor.open_hour
+    || draft.close_hour !== doctor.close_hour;
+
+  async function save() {
+    const problem = hoursProblem(effective);
+    if (problem) return alert(`${doctor.name}: ${problem}`);
+    setSaving(true);
+    const { error: err } = await supabase.from('doctors').update(effective).eq('id', doctor.id);
+    setSaving(false);
+    if (err) alert(`Could not update ${doctor.name}: ${signOutIfUnauthorized(err).message}`);
+    onSaved();
+  }
+
+  return (
+    <div className="flex flex-col gap-1">
+      <HoursFields value={effective} onChange={setDraft} compact />
+      <div className="flex items-center gap-2 text-xs text-gray-500">
+        <span>
+          {hourLabel(effective.open_hour)}–{hourLabel(effective.close_hour)},{' '}
+          {DAYS.filter(([c]) => effective[c]).map(([, l]) => l).join(' ') || 'no days'}
+        </span>
+        {dirty && (
+          <button
+            type="button"
+            className="cursor-pointer rounded bg-gray-800 px-2 py-0.5 text-white disabled:opacity-50"
+            onClick={save}
+            disabled={saving}
+          >
+            {saving ? 'Saving…' : 'Save'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function Doctors() {
   const [rows, error, reload] = useRows(
-    () => supabase.from('doctors').select('id,name,specialty,active').order('id'),
+    () =>
+      supabase
+        .from('doctors')
+        .select(`id,name,specialty,active,open_hour,close_hour,${DAYS.map(([c]) => c).join(',')}`)
+        .order('id'),
     [],
   );
-  const [form, setForm] = useState({ name: '', specialty: '' });
+  const [form, setForm] = useState({ name: '', specialty: '', ...DEFAULT_HOURS });
   const [saving, setSaving] = useState(false);
 
   // Refetch after every write, same as Staff Alerts: an RLS policy that blocks the
@@ -353,13 +483,17 @@ function Doctors() {
     e.preventDefault();
     const name = form.name.trim();
     if (!name) return;
+    const problem = hoursProblem(form);
+    if (problem) return alert(problem);  // caught here so the DB CHECK never has to
+
     setSaving(true);
+    const { name: _n, specialty: _s, ...hours } = form;
     const { error: err } = await supabase
       .from('doctors')
-      .insert({ name, specialty: form.specialty.trim() || null });
+      .insert({ name, specialty: form.specialty.trim() || null, ...hours });
     setSaving(false);
     if (err) return alert(`Could not add ${name}: ${signOutIfUnauthorized(err).message}`);
-    setForm({ name: '', specialty: '' });
+    setForm({ name: '', specialty: '', ...DEFAULT_HOURS });
     reload();
   }
 
@@ -385,6 +519,7 @@ function Doctors() {
             placeholder="Orthodontics (optional)"
           />
         </label>
+        <HoursFields value={form} onChange={setForm} />
         <button
           className="cursor-pointer rounded bg-gray-800 px-3 py-1.5 text-sm text-white hover:bg-gray-700 disabled:opacity-50"
           disabled={saving}
@@ -399,6 +534,7 @@ function Doctors() {
             <tr>
               <TH>Name</TH>
               <TH>Specialty</TH>
+              <TH>Working hours</TH>
               <TH>Status</TH>
               <TH>{''}</TH>
             </tr>
@@ -408,6 +544,9 @@ function Doctors() {
               <tr key={d.id} className="border-b border-gray-200">
                 <td className="px-3 py-2">{d.name}</td>
                 <td className="px-3 py-2">{d.specialty || '—'}</td>
+                <td className="px-3 py-2">
+                  <DoctorSchedule doctor={d} onSaved={reload} />
+                </td>
                 <td className="px-3 py-2">
                   <span className={d.active ? 'text-green-700' : 'text-gray-500'}>
                     {d.active ? 'active' : 'inactive'}
