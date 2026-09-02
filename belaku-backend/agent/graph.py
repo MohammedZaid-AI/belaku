@@ -468,6 +468,49 @@ def handle_cancel(state: AgentState) -> AgentState:
     }
 
 
+HONORIFIC = re.compile(r"^(dr\.?|doctor|prof\.?)$", re.I)
+_WORD = re.compile(r"[a-z]+")
+
+
+def _name_tokens(full_name: str) -> set[str]:
+    """"Dr. Anita Rao" -> {"anita", "rao"}. The honorific is not a name."""
+    return {w for w in _WORD.findall(full_name.lower()) if not HONORIFIC.fullmatch(w)}
+
+
+def mentioned_doctor(session: Session, lead_id: int, message_text: str, doctors: list[Doctor]):
+    """The one doctor the patient named in their own words, or None.
+
+    None covers both "nobody was named" and "more than one matched", because the answer
+    to each is the same: ask. A misspelling simply fails to match and asks too, which is
+    what we want — guessing the wrong doctor is worse than one extra question.
+
+    ponytail: whole-word match on the doctor's own name parts, per spec. A patient whose
+    own name matches a doctor's could self-select; add a "dr" cue requirement if that
+    ever happens in practice.
+    """
+    # Only what the *patient* wrote: our own messages name doctors constantly (the
+    # numbered list names all of them), so scanning outbound text would match everything.
+    said = [message_text, *session.scalars(
+        select(Conversation.message_text)
+        .where(
+            Conversation.lead_id == lead_id,
+            Conversation.direction == MessageDirection.inbound,
+        )
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+        .limit(10)
+    )]
+    words = set(_WORD.findall(" ".join(said).lower()))
+
+    # Score by how much of the name matched, so "Dr Anita Rao" beats the other Rao.
+    # A bare "Rao" ties between them and stays ambiguous, which is the point.
+    scored = [(len(_name_tokens(d.name) & words), d) for d in doctors]
+    best = max((n for n, _ in scored), default=0)
+    if not best:
+        return None
+    top = [d for n, d in scored if n == best]
+    return top[0] if len(top) == 1 else None
+
+
 def handle_booking(state: AgentState) -> AgentState:
     session, lead = state["session"], _lead(state)
     doctors = active_doctors(session)
@@ -484,19 +527,26 @@ def handle_booking(state: AgentState) -> AgentState:
     elif len(doctors) == 1:
         doctor, doctor_id = doctors[0].name, doctors[0].id  # one doctor: never ask
     else:
+        picked_doctor = None
         if prompts.DOCTOR_ASK in last:
             chosen = _pick(state["message_text"], len(doctors))
+            picked_doctor = doctors[chosen] if chosen is not None else None
         else:
             # the slot listing names the doctor it was for — that choice still stands,
             # so picking a slot does not send the patient back to the doctor question
-            chosen = next((i for i, d in enumerate(doctors) if d.name in last), None)
-        if chosen is None:
+            picked_doctor = next((d for d in doctors if d.name in last), None)
+            # ...and if they simply told us ("I want to see Dr Menon"), do not make
+            # them pick their own doctor out of a numbered list
+            if picked_doctor is None:
+                picked_doctor = mentioned_doctor(session, lead.id, state["message_text"], doctors)
+
+        if picked_doctor is None:
             listing = "\n".join(
                 f"{i}. {d.name}" + (f" — {d.specialty}" if d.specialty else "")
                 for i, d in enumerate(doctors, 1)
             )
             return send(prompts.DOCTOR_CHOICE.format(doctors=listing))
-        doctor, doctor_id = doctors[chosen].name, doctors[chosen].id
+        doctor, doctor_id = picked_doctor.name, picked_doctor.id
 
     slots = available_slots(session, doctor_id=doctor_id)
     # A number right after the doctor question answered *that*, so offer slots rather

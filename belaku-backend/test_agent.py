@@ -707,6 +707,114 @@ def test_escalated_lead_cannot_reschedule_or_cancel_past_the_latch():
         s.rollback()
 
 
+def test_naming_a_doctor_skips_the_numbered_question():
+    """"I want to see Dr Menon" already answered it — do not make them pick from a list."""
+    with Session(engine) as s:
+        menon, rao = add_doctors(s, "Dr. Menon", "Dr. Rao")
+        lead = new_lead(s, "9090")
+        lead.stage = LeadStage.qualified
+        s.add(
+            Conversation(
+                lead_id=lead.id,
+                direction=MessageDirection.inbound,
+                message_text="Appointment with Dr Menon please, chipped tooth",
+            )
+        )
+        s.flush()
+
+        fake_llm({"intent": "follow_up_reply", "medical": False})
+        reply = agent.run(s, lead, "yes please")
+
+        assert prompts.DOCTOR_ASK not in reply, reply
+        assert "Dr. Menon" in reply and "Dr. Rao" not in reply
+        assert "Reply with 1, 2 or 3" in reply, "straight to picking a time"
+        s.rollback()
+
+
+def test_no_doctor_mentioned_still_asks_the_question():
+    with Session(engine) as s:
+        add_doctors(s, "Dr. Menon", "Dr. Rao")
+        lead = new_lead(s, "9091")
+        lead.stage = LeadStage.qualified
+        s.add(
+            Conversation(
+                lead_id=lead.id,
+                direction=MessageDirection.inbound,
+                message_text="my tooth has been hurting for a week",
+            )
+        )
+        s.flush()
+
+        fake_llm({"intent": "follow_up_reply", "medical": False})
+        reply = agent.run(s, lead, "can I come in")
+
+        assert prompts.DOCTOR_ASK in reply, reply
+        assert "1. Dr. Menon" in reply and "2. Dr. Rao" in reply
+        s.rollback()
+
+
+def test_ambiguous_or_misspelled_mentions_ask_rather_than_guess():
+    """Guessing the wrong doctor is worse than one extra question."""
+    with Session(engine) as s:
+        add_doctors(s, "Dr. Anita Rao", "Dr. Priya Rao", "Dr. Menon")
+        doctors = agent.active_doctors(s)
+        lead = new_lead(s, "9092")
+
+        # "Rao" matches two of them; "Menonn"/"Mennon" match none
+        for said in ("I want to see Dr Rao", "book me with Dr. Menonn", "Dr Mennon please"):
+            assert agent.mentioned_doctor(s, lead.id, said, doctors) is None, said
+
+        # ...but a full name that is unique still resolves
+        anita = agent.mentioned_doctor(s, lead.id, "Dr Anita Rao please", doctors)
+        assert anita is not None and anita.name == "Dr. Anita Rao"
+        assert agent.mentioned_doctor(s, lead.id, "see dr menon", doctors).name == "Dr. Menon"
+
+        # and the ambiguous case really does fall through to the numbered list
+        lead.stage = LeadStage.qualified
+        s.add(
+            Conversation(
+                lead_id=lead.id, direction=MessageDirection.inbound, message_text="Dr Rao please"
+            )
+        )
+        s.flush()
+        fake_llm({"intent": "follow_up_reply", "medical": False})
+        reply = agent.run(s, lead, "hello?")
+
+        assert prompts.DOCTOR_ASK in reply and "3. Dr. Menon" in reply
+        s.rollback()
+
+
+def test_doctor_question_comes_before_any_time_question():
+    """The reported ordering bug: we asked when they wanted to come in before knowing
+    whose calendar we were checking."""
+    with Session(engine) as s:
+        add_doctors(s, "Dr. Menon", "Dr. Rao")
+        lead = new_lead(s, "9093")
+
+        # intake completes on name + reason alone — no day/time asked here any more
+        fake_llm(
+            {"intent": "new_inquiry", "medical": False},
+            {"reply": "Thanks Zaid, checking who's available.", "name": "Zaid",
+             "reason": "cleaning", "complete": True},
+        )
+        first = agent.run(s, lead, "hi, I'd like a cleaning, I'm Zaid")
+
+        assert prompts.DOCTOR_ASK in first, first
+        assert "Reply with 1, 2 or 3 to confirm" not in first, "no slots before a doctor"
+        for word in ("what day", "what time", "when would"):
+            assert word not in first.lower(), first
+        assert lead.stage is LeadStage.qualified
+
+        # only after the doctor is chosen do real times appear
+        said(s, lead, first)
+        fake_llm({"intent": "follow_up_reply", "medical": False})
+        second = agent.run(s, lead, "2")
+
+        assert prompts.DOCTOR_ASK not in second
+        assert "Dr. Rao" in second and "Reply with 1, 2 or 3 to confirm" in second
+        s.rollback()
+
+
 def test_slots_follow_each_doctors_own_hours_and_days():
     with Session(engine) as s:
         early, late = add_doctors(s, "Dr. Early", "Dr. Late")

@@ -67,16 +67,20 @@ You are collecting intake details over WhatsApp for {clinic_name}. Be warm,
 brief (1-2 short sentences), and ask for ONE missing item at a time, in order:
 1. the patient's name
 2. the reason for their visit (record their words; do not comment on them)
-3. their preferred day/time to come in
 
 Known already: name={known_name}, reason={known_reason}
 Patient's language preference: {language}. Reply in that language.
 
+NEVER ask which doctor they want to see, and NEVER ask what day or time they
+would like. The next step does both, in that order, using the chosen doctor's
+real availability — asking "when would you like to come in?" before we know
+whose calendar we are checking produces times we cannot honour.
+
 Reply with ONLY a JSON object, no prose, no code fences:
 {{"reply": "<message to send>", "name": "<name or null>", "reason": "<reason or null>", "complete": true|false}}
 
-complete=true only when name, reason AND a preferred day/time are all known.
-When complete=true, your reply should say you're checking available slots.
+complete=true as soon as BOTH the name and the reason are known.
+When complete=true, your reply should say you're checking who is available.
 """
 )
 
